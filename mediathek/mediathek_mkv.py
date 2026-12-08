@@ -2,6 +2,12 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 11
+#   - Video choice: at equal resolution HEVC (vcodec hev1.*, hvc1.*, ...) is
+#     preferred over H.264 (avc1.*), then AV1, VP9; the codec now ranks
+#     before fps. --prefer-codec (default hevc) accepts a family name
+#     (hevc, avc1, av01, vp9) or a vcodec prefix.
+#
 # Version 10
 #   - ARTE episodes with their own name (Twin Peaks Staffel 1/2): yt-dlp's
 #     title is only the episode name, so series/season/episode now come from
@@ -125,7 +131,7 @@ Usage:
                                                   offer to replace this file if newer
   mediathek_mkv.py download [URL] [opts]          download one URL; without URL read
                                                   URLs line by line from stdin
-  opts: [-o OUT.mkv] [--info-json INFO.json] [--prefer-codec avc1] [--max-height N]
+  opts: [-o OUT.mkv] [--info-json INFO.json] [--prefer-codec hevc] [--max-height N]
         [--keep] [--dry-run]
   (-o and --info-json only for a single download)
 
@@ -134,7 +140,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 10
+VERSION = 11
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -193,10 +199,30 @@ def is_video(f):
 
 
 
+CODEC_FAMILIES = {   # vcodec prefixes (lower case) as yt-dlp reports them
+    "hevc": ("hev1", "hvc1", "hevc", "h265", "h.265", "dvh1", "dvhe"),
+    "avc1": ("avc1", "avc3", "avc", "h264", "h.264"),
+    "av01": ("av01", "av1"),
+    "vp9": ("vp09", "vp9"),
+}
+CODEC_ORDER = ["hevc", "avc1", "av01", "vp9"]     # default preference, best first
+
+
+def codec_rank(vcodec, prefer_codec):
+    """higher is better: --prefer-codec first, then CODEC_ORDER"""
+    v = (vcodec or "").lower()
+    order = [prefer_codec.lower()] + [c for c in CODEC_ORDER if c != prefer_codec.lower()]
+    for i, fam in enumerate(order):
+        if v.startswith(CODEC_FAMILIES.get(fam, (fam,))):
+            return len(order) - i
+    return 0
+
+
 def pick_video(formats, prefer_codec, max_height=None):
     """Highest resolution wins, even if only offered with muxed audio (ZDF's
     4K is a progressive HEVC mp4); only its video stream is used.
-    Ties: fps, video-only, preferred codec, main version, bitrate."""
+    Ties: codec (HEVC before H.264 before AV1/VP9, --prefer-codec first),
+    fps, video-only, main version, bitrate."""
     vids = [f for f in formats if is_video(f)]
     if max_height:
         vids = [f for f in vids if num(f.get("height")) <= max_height] or vids
@@ -204,8 +230,8 @@ def pick_video(formats, prefer_codec, max_height=None):
         sys.exit("no video formats found")
 
     def key(f):
-        return (num(f.get("height")), num(f.get("fps")), f.get("acodec") == "none",
-                str(f.get("vcodec", "")).startswith(prefer_codec),
+        return (num(f.get("height")), codec_rank(f.get("vcodec"), prefer_codec),
+                num(f.get("fps")), f.get("acodec") == "none",
                 num(f.get("language_preference")), num(f.get("tbr")))
     return max(vids, key=key)
 
@@ -1583,7 +1609,9 @@ def main():
     sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-validate,download,selfupdate}")
 
     def dl_opts(p):
-        p.add_argument("--prefer-codec", default="avc1", help="tie-break video codec prefix (default avc1)")
+        p.add_argument("--prefer-codec", default="hevc",
+                       help="preferred video codec at equal resolution: hevc (default), avc1, "
+                            "av01, vp9 or a vcodec prefix")
         p.add_argument("--max-height", type=int, help="limit video resolution, e.g. 1080")
         p.add_argument("--keep", action="store_true", help="keep the temporary work directory")
         p.add_argument("--dry-run", action="store_true", help="only print what would be done")
@@ -1654,7 +1682,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 10)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 11)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1744,8 +1772,11 @@ if __name__ == "__main__":
 #   download each chosen format separately with
 #   "yt-dlp --load-info-json info.json -f ID". Video: highest resolution,
 #   even if only available with muxed audio (ZDF 4K is a progressive HEVC
-#   mp4) -- then only its video stream is used; ties: fps, video-only,
-#   --prefer-codec (default avc1), language_preference, bitrate;
+#   mp4) -- then only its video stream is used; ties:
+#   codec (HEVC = vcodec hev1/hvc1/hevc/h265/dvh1/dvhe, before H.264 =
+#   avc1/avc3/h264, before AV1, VP9; --prefer-codec, default hevc, moves a
+#   family or prefix to the front), fps, video-only, language_preference,
+#   bitrate;
 #   --max-height N limits the resolution. Audio: every distinct track
 #   (key: language + track name; the name is the HLS rendition name in the
 #   format_id, e.g. hls-audio0-TV_Ton-11, VOA-STA-audio_0-Deutsch__
