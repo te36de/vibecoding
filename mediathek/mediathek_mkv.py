@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 9
+#   - Windows robustness: yt-dlp output is requested and read as UTF-8
+#     (--encoding utf-8; Windows defaults to cp1252), and printing a title
+#     the console cannot show no longer aborts (backslashreplace).
+#
 # Version 8
 #   - New command selfupdate: fetches mediathek/mediathek_mkv.py from
 #     github.com/te36de/vibecoding (main), compares VERSION, reports "ok" if
@@ -119,7 +124,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 8
+VERSION = 9
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -802,8 +807,9 @@ def video_key(url):
 def ard_ytdlp_entries(index_url):
     """flat playlist entries yt-dlp finds for an ARD series/season URL"""
     try:
-        r = subprocess.run(["yt-dlp", "--flat-playlist", "-J", "--no-warnings", index_url],
-                           capture_output=True, text=True, timeout=300)
+        r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--flat-playlist", "-J",
+                            "--no-warnings", index_url], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=300)
         if r.returncode:
             raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else r.returncode)
         out, todo = [], [json.loads(r.stdout)]
@@ -1248,8 +1254,9 @@ def list_titles(urls):
     from concurrent.futures import ThreadPoolExecutor
 
     def one(url):
-        r = subprocess.run(["yt-dlp", "--no-playlist", "--no-warnings", "--print", INFO_FIELDS, url],
-                           capture_output=True, text=True, timeout=300)
+        r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
+                            "--print", INFO_FIELDS, url], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=300)
         if r.returncode or not r.stdout.strip():
             err = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}"
             return None, f"{url}: {err}"
@@ -1294,7 +1301,7 @@ def download_one(url, a):
             shutil.copy(a.info_json, info_path)
         else:
             with open(info_path, "wb") as fh:
-                run(["yt-dlp", "-J", "--no-playlist", url], stdout=fh)
+                run(["yt-dlp", "--encoding", "utf-8", "-J", "--no-playlist", url], stdout=fh)
         info = json.loads(info_path.read_text(encoding="utf-8"))
         if info.get("_type") == "playlist":
             sys.exit("URL is a playlist/index page; pass a single video URL")
@@ -1584,6 +1591,12 @@ def main():
     p.add_argument("--info-json", help="use an existing 'yt-dlp -J' output instead of URL")
     dl_opts(p)
 
+    # Windows: console/pipe encodings are often not UTF-8; never die on a title
+    for st in (sys.stdout, sys.stderr):
+        try:
+            st.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
     if len(sys.argv) < 2:
         ap.print_help()
         return 2
@@ -1618,7 +1631,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 8)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 9)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1643,7 +1656,8 @@ if __name__ == "__main__":
 #     download [URL]            download URL, without URL read URLs line by
 #                               line from stdin (skip blank and # lines)
 #   Multi-downloads continue after failures, print a summary, exit 1 if any
-#   failed.
+#   failed. Must also work on Windows: call yt-dlp with --encoding utf-8 and
+#   read its output as UTF-8, set stdout/stderr errors="backslashreplace".
 #     selfupdate [--yes]        fetch https://raw.githubusercontent.com/te36de/
 #                               vibecoding/main/mediathek/mediathek_mkv.py,
 #                               compare its VERSION with the running one,
