@@ -2,6 +2,16 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 10
+#   - ARTE episodes with their own name (Twin Peaks Staffel 1/2): yt-dlp's
+#     title is only the episode name, so series/season/episode now come from
+#     ARTE's player config (api.arte.tv/api/player/v2/config/<lang>/<id>,
+#     "Twin Peaks - Staffel 1 (1/8)"); file name e.g.
+#     Twin_Peaks.S01E01.Das_Geheimnis_von_Twin_Peaks.mkv. Files named by
+#     version 9 (episode name only) are renamed.
+#   - The series name is only removed from an episode title where it stands
+#     as a separate part ("Das Geheimnis von Twin Peaks" stays complete).
+#
 # Version 9
 #   - Windows robustness: yt-dlp output is requested and read as UTF-8
 #     (--encoding utf-8; Windows defaults to cp1252), and printing a title
@@ -124,7 +134,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 9
+VERSION = 10
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -627,6 +637,17 @@ def episode_info(info, url):
             print(f"warning: no episode info from {page}: {e}", file=sys.stderr)
     if (season is None or episode is None) and "arte.tv/" in page:
         m = ARTE_TITLE_RE.match(info.get("title") or "")
+        if not m:
+            # episodes with their own name: yt-dlp's title is only that name,
+            # "Series - Staffel N (k/M)" is in ARTE's player config
+            pm, lm = ARTE_PID_RE.search(page), re.search(r"arte\.tv/(\w\w)/", page)
+            if pm:
+                try:
+                    meta = json.loads(http_get(ARTE_CONFIG.format(
+                        lang=lm.group(1) if lm else "de", pid=pm.group(1))))["data"]["attributes"]["metadata"]
+                    m = ARTE_TITLE_RE.match(meta.get("title") or "")
+                except Exception as e:
+                    print(f"warning: no ARTE metadata for {page}: {e}", file=sys.stderr)
         if m:
             season, episode = int(m.group(2) or 1), int(m.group(3))
             series = series or m.group(1).strip()
@@ -650,12 +671,13 @@ def episode_title(title, series):
     "Folge N", "Staffel N", "Episode N", "Season N", "S01E02", "(3/8)".
     ARD titles like "Folge 1 · Staffel 2 | Babylon Berlin" become ""."""
     t = title or ""
-    if series:
-        t = re.sub(re.escape(series), " | ", t, flags=re.I)
     t = re.sub(r"\b(Folge|Episode|Staffel|Season)\s*\d+\b", " | ", t, flags=re.I)
     t = re.sub(r"\bS\d{1,3}\s*/?\s*E\d{1,4}\b", " | ", t, flags=re.I)
     t = re.sub(r"\(\s*\d+\s*/\s*\d+\s*\)", " | ", t)
     t = re.sub(r"[(\[][\s·•|:,;/\-–—]*[)\]]", " | ", t)     # brackets emptied above
+    if series:      # only as a separate part, "Das Geheimnis von Twin Peaks" stays
+        sp = r"\s*[-|·•:–—]\s*"
+        t = re.sub(r"(^|" + sp + r")" + re.escape(series) + r"(?=" + sp + r"|\s*$)", " | ", t.strip(), flags=re.I)
     sep = r"[\s·•|:,;/\-–—]+"
     parts = [re.sub("^" + sep + "|" + sep + "$", "", x) for x in re.split(r"\s*[·•|]\s*", t)]
     parts = [x for x in parts if re.search(r"\w", x)]
@@ -891,6 +913,7 @@ def ard_play_urls(index_url, trailers=False, extras=False, variants=False):
 ARTE_RC_RE = re.compile(r'arte\.tv/(\w\w)/videos/(RC-\d+)')
 ARTE_PID_RE = re.compile(r'/videos/(\d{6}-\d{3}-[A-Z])')
 ARTE_PLAYLIST = "https://api.arte.tv/api/player/v2/playlist/{lang}/{rc}"
+ARTE_CONFIG = "https://api.arte.tv/api/player/v2/config/{lang}/{pid}"
 # "Beforeigners - Mörderische Zeiten - Staffel 2 (1/6)", "Mix Tape (3/8)"
 ARTE_TITLE_RE = re.compile(r'^(.*?)(?:\s+-\s+Staffel\s+(\d+))?\s*\((\d+)/(\d+)\)\s*$')
 
@@ -1631,7 +1654,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 9)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 10)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1766,10 +1789,13 @@ if __name__ == "__main__":
 #   episodes as Series.SxxEyy.Episode_Title.mkv using
 #   season_number/episode_number from yt-dlp or, for ZDF /serien/ URLs, the
 #   episodeInfo of the episode page, for ARD the -sNN-eNN in the URL slug,
-#   for ARTE the title "Series - Staffel N (k/M)" or "Series (k/M)"
+#   for ARTE the title "Series - Staffel N (k/M)" or "Series (k/M)" (if
+#   yt-dlp's title is only the episode name, take metadata.title from
+#   https://api.arte.tv/api/player/v2/config/<lang>/<programme id>)
 #   (series name from yt-dlp or the URL: ZDF /serien/<name>-NNN/, ARD
 #   /video/<show>/). Remove from the episode title what the name already
-#   says (series name, "Folge N", "Staffel N", "Episode N", "Season N",
+#   says (series name only as a separate part, "Folge N", "Staffel N",
+#   "Episode N", "Season N",
 #   "S01E02", "(3/8)" and the separators around them); if nothing is left,
 #   name the file just Series.SxxEyy.mkv. Before downloading skip if the
 #   result exists; if it exists under an older name (plain title, the
