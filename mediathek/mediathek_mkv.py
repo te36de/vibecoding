@@ -2,6 +2,25 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 8
+#   - New command selfupdate: fetches mediathek/mediathek_mkv.py from
+#     github.com/te36de/vibecoding (main), compares VERSION, reports "ok" if
+#     the running version is the latest, otherwise shows the changelog of the
+#     newer versions and asks before replacing this file (--yes: no
+#     question); the old file is kept as mediathek_mkv.py.v<old version>.
+#
+# Version 7
+#   - list/list-title/list-download for ARTE collections
+#     (arte.tv/<lang>/videos/RC-NNNNNN/...): episodes via ARTE's player API
+#     (api.arte.tv/api/player/v2/playlist/<lang>/<RC>), including all season
+#     sub-collections found on the page (recognised by programme-ID series
+#     number or title; recommendations for other series are ignored), in
+#     season/episode order; trailers only with --trailers.
+#   - download: season/episode/series for ARTE from titles like
+#     "Series - Staffel 2 (1/6)" or "Series (3/8)".
+#   - list-validate: ARTE entries compared by programme ID; added Mix Tape,
+#     Beforeigners (2 seasons) and Twin Peaks (Staffel 1, 2, The Return).
+#
 # Version 6
 #   - Fix: list-download had lost its download options (--keep, --dry-run,
 #     --prefer-codec, --max-height) and failed every download with
@@ -78,15 +97,17 @@
 Usage:
   mediathek_mkv.py list INDEX_URL [--trailers] [--extras] [--variants]
                                                   print the play URLs of all videos
-                                                  linked from a ZDF collection/series page
-                                                  or an ARD series page (all seasons,
-                                                  sorted SxxEyy)
+                                                  linked from a ZDF collection/series page,
+                                                  an ARD series page or an ARTE collection
+                                                  (RC-...) (all seasons, sorted SxxEyy)
   mediathek_mkv.py list-title INDEX_URL [...]     print the file names list-download
                                                   would create (no download)
   mediathek_mkv.py list-download INDEX_URL [opts] download all of them
   mediathek_mkv.py list-validate [--print-current]
                                                   run "list" on the built-in test pages
                                                   and compare with stored results
+  mediathek_mkv.py selfupdate [--yes]             compare with the version on GitHub,
+                                                  offer to replace this file if newer
   mediathek_mkv.py download [URL] [opts]          download one URL; without URL read
                                                   URLs line by line from stdin
   opts: [-o OUT.mkv] [--info-json INFO.json] [--prefer-codec avc1] [--max-height N]
@@ -98,7 +119,8 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 6
+VERSION = 8
+UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
 import json
@@ -586,8 +608,8 @@ def safe_name(s):
 
 
 def episode_info(info, url):
-    """(series, season, episode); numbers from yt-dlp, else from the ZDF page
-    or the ARD URL slug (...-s01-e02)"""
+    """(series, season, episode); numbers from yt-dlp, else from the ZDF page,
+    the ARD URL slug (...-s01-e02) or the ARTE title ("X - Staffel 2 (1/6)")"""
     series = info.get("series")
     season, episode = info.get("season_number"), info.get("episode_number")
     page = info.get("webpage_url") or url or ""
@@ -598,6 +620,11 @@ def episode_info(info, url):
                 season, episode = n
         except Exception as e:
             print(f"warning: no episode info from {page}: {e}", file=sys.stderr)
+    if (season is None or episode is None) and "arte.tv/" in page:
+        m = ARTE_TITLE_RE.match(info.get("title") or "")
+        if m:
+            season, episode = int(m.group(2) or 1), int(m.group(3))
+            series = series or m.group(1).strip()
     if (season is None or episode is None) and "ardmediathek.de/" in page:
         m = ARD_VIDEO_RE.search(page)
         em = ARD_EP_RE.search(m.group(2)) if m else None
@@ -764,7 +791,11 @@ ARD_VARIANT_RE = re.compile(r'-(audiodeskription|mit-gebaerdensprache|gebaerdens
 
 
 def video_key(url):
-    """ID used to compare/deduplicate play URLs: last path component"""
+    """ID used to compare/deduplicate play URLs: ARTE programme ID, else
+    the last path component"""
+    m = ARTE_PID_RE.search(url)
+    if m:
+        return m.group(1)
     return url.split("?")[0].split("#")[0].rstrip("/").rsplit("/", 1)[-1]
 
 
@@ -850,7 +881,85 @@ def ard_play_urls(index_url, trailers=False, extras=False, variants=False):
     return urls
 
 
+# ---------------------------------------------------------------- ARTE collections
+ARTE_RC_RE = re.compile(r'arte\.tv/(\w\w)/videos/(RC-\d+)')
+ARTE_PID_RE = re.compile(r'/videos/(\d{6}-\d{3}-[A-Z])')
+ARTE_PLAYLIST = "https://api.arte.tv/api/player/v2/playlist/{lang}/{rc}"
+# "Beforeigners - Mörderische Zeiten - Staffel 2 (1/6)", "Mix Tape (3/8)"
+ARTE_TITLE_RE = re.compile(r'^(.*?)(?:\s+-\s+Staffel\s+(\d+))?\s*\((\d+)/(\d+)\)\s*$')
+
+
+def arte_playlist(lang, rc):
+    """(title, [(programme id, title, url)]) of an ARTE collection, via the
+    player API (the page HTML only holds the first season)"""
+    url, items, title = ARTE_PLAYLIST.format(lang=lang, rc=rc), [], None
+    while url:
+        a = json.loads(http_get(url))["data"]["attributes"]
+        title = title or a["metadata"]["title"]
+        for it in a.get("items") or []:
+            link = (it.get("link") or {}).get("url") or \
+                f"https://www.arte.tv/{lang}/videos/{it['providerId']}/"
+            items.append((it["providerId"], it.get("title") or "", link))
+        url = ((a["metadata"].get("config") or {}).get("nextPage"))
+    return title, items
+
+
+def arte_play_urls(index_url, trailers=False):
+    """Episodes of an ARTE collection (RC-...) including all its season
+    sub-collections. Sub-collections are recognised among the RC links of the
+    page (which also holds recommendations for other series) by sharing the
+    programme-ID series number or the title (without "- Staffel N")."""
+    from concurrent.futures import ThreadPoolExecutor
+    lang, rc = ARTE_RC_RE.search(index_url).groups()
+    html = http_get(index_url)
+    title, items = arte_playlist(lang, rc)
+    base = re.sub(r"\s+-\s+Staffel\s+\d+\s*$", "", title).strip().lower()
+    series_ids = {pid[:6] for pid, _, _ in items}
+    subs = [x for x in dict.fromkeys(re.findall(r"RC-\d{6}", html)) if x != rc]
+
+    def get(x):
+        try:
+            return x, arte_playlist(lang, x)
+        except Exception as e:
+            print(f"warning: ARTE collection {x}: {e}", file=sys.stderr)
+            return x, None
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(get, subs))
+    colls = [(rc, title, items)]
+    for x, res in results:
+        if not res:
+            continue
+        t, its = res
+        tl = (t or "").strip().lower()
+        if any(pid[:6] in series_ids for pid, _, _ in its) or \
+                (tl.startswith(base) and not tl[len(base):len(base) + 1].isalnum()):
+            colls.append((x, t, its))
+    colls.sort(key=lambda c: c[0])            # RC numbers follow the season order
+
+    urls, seen, n_trailers = [], set(), 0
+    for _, ctitle, its in colls:
+        def epno(it):
+            m = ARTE_TITLE_RE.match(it[1])
+            return int(m.group(3)) if m else 0
+        for pid, t, link in sorted(its, key=epno):
+            if pid in seen:
+                continue
+            seen.add(pid)
+            if not trailers and re.search(r"trailer", t + link, re.I):
+                n_trailers += 1
+                continue
+            urls.append(link)
+    names = ", ".join(f"{c[1]} [{len(c[2])}]" for c in colls[1:]) or "-"
+    print(f"arte: {title}; sub-collections: {names}; {len(urls)} videos"
+          + (f", skipped {n_trailers} trailers (--trailers)" if n_trailers else ""), file=sys.stderr)
+    if not urls:
+        print(f"warning: no video links found in {index_url}", file=sys.stderr)
+    return urls
+
+
 def index_play_urls(index_url, trailers=False, extras=False, variants=False):
+    if ARTE_RC_RE.search(index_url):
+        return arte_play_urls(index_url, trailers)
     if "ardmediathek.de/" in index_url:
         return ard_play_urls(index_url, trailers, extras, variants)
     return zdf_play_urls(index_url, trailers, extras)
@@ -995,6 +1104,81 @@ VALIDATE = {
         "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS92aWRlby1ERUctLTMxNzg1OQ",
         "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS92aWRlby0xNjc3MQ",
         "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS92aWRlby0xNDc2",
+    ],
+    "https://www.arte.tv/de/videos/RC-028051/mix-tape/": [
+        "https://www.arte.tv/de/videos/129329-001-A/",
+        "https://www.arte.tv/de/videos/129329-002-A/",
+        "https://www.arte.tv/de/videos/129329-003-A/",
+        "https://www.arte.tv/de/videos/129329-004-A/",
+        "https://www.arte.tv/de/videos/129329-005-A/",
+        "https://www.arte.tv/de/videos/129329-006-A/",
+        "https://www.arte.tv/de/videos/129329-007-A/",
+        "https://www.arte.tv/de/videos/129329-008-A/",
+    ],
+    "https://www.arte.tv/de/videos/RC-027966/beforeigners-moerderische-zeiten/": [
+        "https://www.arte.tv/de/videos/129848-001-A/",
+        "https://www.arte.tv/de/videos/129848-002-A/",
+        "https://www.arte.tv/de/videos/129848-003-A/",
+        "https://www.arte.tv/de/videos/129848-004-A/",
+        "https://www.arte.tv/de/videos/129848-005-A/",
+        "https://www.arte.tv/de/videos/129848-006-A/",
+        "https://www.arte.tv/de/videos/129848-007-A/",
+        "https://www.arte.tv/de/videos/129848-008-A/",
+        "https://www.arte.tv/de/videos/129848-009-A/",
+        "https://www.arte.tv/de/videos/129848-010-A/",
+        "https://www.arte.tv/de/videos/129848-011-A/",
+        "https://www.arte.tv/de/videos/129848-012-A/",
+    ],
+    "https://www.arte.tv/de/videos/RC-027513/twin-peaks/": [
+        # Staffel 1 (8), Staffel 2 (22), The Return (18)
+        "https://www.arte.tv/de/videos/044639-001-A/",
+        "https://www.arte.tv/de/videos/044639-002-A/",
+        "https://www.arte.tv/de/videos/044639-003-A/",
+        "https://www.arte.tv/de/videos/044639-004-A/",
+        "https://www.arte.tv/de/videos/044639-005-A/",
+        "https://www.arte.tv/de/videos/044639-006-A/",
+        "https://www.arte.tv/de/videos/044639-007-A/",
+        "https://www.arte.tv/de/videos/044639-008-A/",
+        "https://www.arte.tv/de/videos/044639-009-A/",
+        "https://www.arte.tv/de/videos/044639-010-A/",
+        "https://www.arte.tv/de/videos/044639-011-A/",
+        "https://www.arte.tv/de/videos/044639-012-A/",
+        "https://www.arte.tv/de/videos/044639-013-A/",
+        "https://www.arte.tv/de/videos/044639-014-A/",
+        "https://www.arte.tv/de/videos/044639-015-A/",
+        "https://www.arte.tv/de/videos/044639-016-A/",
+        "https://www.arte.tv/de/videos/044639-017-A/",
+        "https://www.arte.tv/de/videos/044639-018-A/",
+        "https://www.arte.tv/de/videos/044639-019-A/",
+        "https://www.arte.tv/de/videos/044639-020-A/",
+        "https://www.arte.tv/de/videos/044639-021-A/",
+        "https://www.arte.tv/de/videos/044639-022-A/",
+        "https://www.arte.tv/de/videos/044639-023-A/",
+        "https://www.arte.tv/de/videos/044639-024-A/",
+        "https://www.arte.tv/de/videos/044639-025-A/",
+        "https://www.arte.tv/de/videos/044639-026-A/",
+        "https://www.arte.tv/de/videos/044639-027-A/",
+        "https://www.arte.tv/de/videos/044639-028-A/",
+        "https://www.arte.tv/de/videos/044639-029-A/",
+        "https://www.arte.tv/de/videos/044639-030-A/",
+        "https://www.arte.tv/de/videos/126177-001-A/",
+        "https://www.arte.tv/de/videos/126177-002-A/",
+        "https://www.arte.tv/de/videos/126177-003-A/",
+        "https://www.arte.tv/de/videos/126177-004-A/",
+        "https://www.arte.tv/de/videos/126177-005-A/",
+        "https://www.arte.tv/de/videos/126177-006-A/",
+        "https://www.arte.tv/de/videos/126177-007-A/",
+        "https://www.arte.tv/de/videos/126177-008-A/",
+        "https://www.arte.tv/de/videos/126177-009-A/",
+        "https://www.arte.tv/de/videos/126177-010-A/",
+        "https://www.arte.tv/de/videos/126177-011-A/",
+        "https://www.arte.tv/de/videos/126177-012-A/",
+        "https://www.arte.tv/de/videos/126177-013-A/",
+        "https://www.arte.tv/de/videos/126177-014-A/",
+        "https://www.arte.tv/de/videos/126177-015-A/",
+        "https://www.arte.tv/de/videos/126177-016-A/",
+        "https://www.arte.tv/de/videos/126177-017-A/",
+        "https://www.arte.tv/de/videos/126177-018-A/",
     ],
 }
 
@@ -1288,6 +1472,60 @@ def download_one(url, a):
             pass
 
 
+# ---------------------------------------------------------------- selfupdate
+def selfupdate(assume_yes=False):
+    """compare with the version on GitHub; after approval replace this file"""
+    import urllib.error
+    try:
+        new = http_get(UPDATE_URL)
+    except urllib.error.HTTPError as e:
+        print(f"selfupdate: cannot fetch {UPDATE_URL}: HTTP {e.code}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"selfupdate: cannot fetch {UPDATE_URL}: {e}", file=sys.stderr)
+        return 1
+    m = re.search(r"^VERSION = (\d+)", new, re.M)
+    if not m:
+        print("selfupdate: no VERSION found in the GitHub file, not updating", file=sys.stderr)
+        return 1
+    remote = int(m.group(1))
+    if remote == VERSION:
+        print(f"ok: version {VERSION} is the latest")
+        return 0
+    if remote < VERSION:
+        print(f"ok: running version {VERSION} is newer than GitHub's version {remote}")
+        return 0
+    print(f"version {remote} is available (running {VERSION}). Changes:")
+    for v in range(remote, VERSION, -1):          # changelog entries of newer versions
+        cm = re.search(r"^# Version %d\n(.*?)(?=^# Version \d+\n|^# =+)" % v, new, re.M | re.S)
+        if cm:
+            print(f"  Version {v}:")
+            for line in cm.group(1).splitlines():
+                if line.strip("# "):
+                    print("  " + line[1:].rstrip())
+    try:
+        compile(new, UPDATE_URL, "exec")
+    except SyntaxError as e:
+        print(f"selfupdate: downloaded file does not compile ({e}), not updating", file=sys.stderr)
+        return 1
+    me = Path(__file__).resolve()
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            print("selfupdate: no terminal to ask for approval; run with --yes", file=sys.stderr)
+            return 1
+        if input(f"Replace {me} with version {remote}? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("not updated")
+            return 0
+    backup = me.with_name(me.name + f".v{VERSION}")
+    tmp = me.with_name("." + me.name + ".new")
+    tmp.write_text(new, encoding="utf-8")
+    os.chmod(tmp, os.stat(me).st_mode)
+    shutil.copy2(me, backup)
+    os.replace(tmp, me)                           # atomic on the same filesystem
+    print(f"updated {me} to version {remote} (previous version kept as {backup.name})")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 def download_many(urls, a):
     ok = 0
@@ -1312,7 +1550,7 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-validate,download}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-validate,download,selfupdate}")
 
     def dl_opts(p):
         p.add_argument("--prefer-codec", default="avc1", help="tie-break video codec prefix (default avc1)")
@@ -1338,6 +1576,8 @@ def main():
     p = sub.add_parser("list-validate", help="check 'list' against stored expected results")
     p.add_argument("--print-current", action="store_true",
                    help="also print current results in VALIDATE format")
+    p = sub.add_parser("selfupdate", help="update this script from GitHub (asks first)")
+    p.add_argument("--yes", action="store_true", help="update without asking")
     p = sub.add_parser("download", help="download URL, or URLs read from stdin")
     p.add_argument("url", nargs="?")
     p.add_argument("-o", "--output", help="output .mkv (default: <title>.mkv)")
@@ -1357,6 +1597,8 @@ def main():
         return 0
     if a.cmd == "list-validate":
         return list_validate(a.print_current)
+    if a.cmd == "selfupdate":
+        return selfupdate(a.yes)
     if a.cmd == "list-title":
         return list_titles(index_play_urls(a.index_url, a.trailers, a.extras, a.variants))
     if a.cmd == "list-download":
@@ -1376,7 +1618,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 6)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 8)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1402,6 +1644,15 @@ if __name__ == "__main__":
 #                               line from stdin (skip blank and # lines)
 #   Multi-downloads continue after failures, print a summary, exit 1 if any
 #   failed.
+#     selfupdate [--yes]        fetch https://raw.githubusercontent.com/te36de/
+#                               vibecoding/main/mediathek/mediathek_mkv.py,
+#                               compare its VERSION with the running one,
+#                               print "ok" if not newer; else print the
+#                               changelog entries of the newer versions, check
+#                               that the file compiles, ask y/N (no terminal:
+#                               require --yes), keep the old file as
+#                               <name>.v<old version> and atomically replace
+#                               the running script (keeping its permissions).
 #
 # Prompt 2 (list):
 #   ZDF index pages, e.g. https://www.zdf.de/james-bond-filme-collection-100
@@ -1429,12 +1680,25 @@ if __name__ == "__main__":
 #   -audiodeskription, -mit-gebaerdensprache etc. are separate versions on
 #   ARD: only with --variants; trailers only with --trailers. Print a summary
 #   of what was found and skipped to stderr.
+#   ARTE collections, e.g. https://www.arte.tv/de/videos/RC-028051/mix-tape/
+#   and https://www.arte.tv/de/videos/RC-027513/twin-peaks/: the page HTML
+#   only holds the first season, so use the player API
+#   https://api.arte.tv/api/player/v2/playlist/<lang>/<RC> (data.attributes:
+#   metadata.title, metadata.config.nextPage, items[].providerId/title/
+#   link.url). Take the RC-NNNNNN ids linked from the page; those whose
+#   items share the 6-digit programme series number with the main
+#   collection, or whose title starts with the main title without
+#   " - Staffel N", are season sub-collections (others are recommendations,
+#   e.g. "Westend Girl"). Order collections by RC number, items by the
+#   "(k/M)" in their title, deduplicate by programme id, skip trailers
+#   unless --trailers.
 #
 # Prompt 3 (list-validate):
 #   Store a table VALIDATE {index_url: [expected play URLs]} in the script
 #   (the 25 James Bond movies, 6 Ludwig episodes, 43 Doppelhaushaelfte
 #   episodes, Babylon Berlin: 49 episodes + 3 specials), run list on each,
-#   compare as sets of video ids (last URL path component; report missing,
+#   (ARTE: Mix Tape 8, Beforeigners 12, Twin Peaks 48), compare as sets of
+#   video ids (ARTE programme id, else last URL path component; report missing,
 #   extra, duplicates), --print-current prints the current results as a new
 #   table.
 #
@@ -1487,7 +1751,8 @@ if __name__ == "__main__":
 #   "_"; " | ", " · ", " • ", " – ", " — " count as " - "); series
 #   episodes as Series.SxxEyy.Episode_Title.mkv using
 #   season_number/episode_number from yt-dlp or, for ZDF /serien/ URLs, the
-#   episodeInfo of the episode page, for ARD the -sNN-eNN in the URL slug
+#   episodeInfo of the episode page, for ARD the -sNN-eNN in the URL slug,
+#   for ARTE the title "Series - Staffel N (k/M)" or "Series (k/M)"
 #   (series name from yt-dlp or the URL: ZDF /serien/<name>-NNN/, ARD
 #   /video/<show>/). Remove from the episode title what the name already
 #   says (series name, "Folge N", "Staffel N", "Episode N", "Season N",
