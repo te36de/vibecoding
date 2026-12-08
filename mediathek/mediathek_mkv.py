@@ -1,0 +1,1504 @@
+#!/usr/bin/env python3
+# ============================================================================
+# mediathek_mkv.py -- CHANGELOG
+# ----------------------------------------------------------------------------
+# Version 6
+#   - Fix: list-download had lost its download options (--keep, --dry-run,
+#     --prefer-codec, --max-height) and failed every download with
+#     "'Namespace' object has no attribute 'keep'".
+#
+# Version 5
+#   - File names: " | ", " · ", " • ", " – ", " — " are separators like
+#     " - " and become "." ("Babylon Berlin | Making-of" ->
+#     Babylon_Berlin.Making-of.mkv instead of Babylon_Berlin___Making-of.mkv);
+#     files named by older versions are renamed.
+#
+# Version 4
+#   - New command list-title: like list, but prints the MKV file names that
+#     list-download would create (yt-dlp metadata only, no download); notes
+#     on stderr when a file already exists or would be renamed.
+#
+# Version 3
+#   - Episode filenames: the episode title is cleaned of the series name,
+#     "Folge N", "Staffel N", "Episode N", "Season N", "S01E02" and "(3/8)";
+#     if nothing remains (ARD: "Folge 1 · Staffel 2 | Babylon Berlin") the
+#     name is just Series.SxxEyy.mkv. Files named by version 2 are renamed.
+#
+# Version 2
+#   - list/list-download also for ARD Mediathek series pages
+#     (ardmediathek.de/serie/<show>/staffel-N/<id>/N): yt-dlp's flat playlist
+#     plus the videos linked from all season pages (yt-dlp misses specials);
+#     episode numbers from the URL slug (-sNN-eNN), sorted; specials kept;
+#     audio description / sign language versions (separate videos on ARD)
+#     only with --variants; trailers only with --trailers.
+#   - list-validate compares by video ID (last URL path component); added
+#     Babylon Berlin (49 episodes + 3 specials).
+#   - download: season/episode for ARD from the URL slug, series name from
+#     the /video/<show>/ path when yt-dlp gives none.
+#
+# Version 1
+#   Initial version.
+#   - Commands: list, list-download, list-validate, download (URL or stdin);
+#     no arguments -> usage.
+#   - list: play URLs from ZDF collection/series pages (direct /video/ and
+#     /play/ links, /filme/...-movie-NNN pages as fallback, trailers only with
+#     --trailers). Series pages: all seasons via ?staffel=N, only videos with
+#     season/episode numbers (extras with --extras), sorted by SxxEyy.
+#   - list-validate: compares list output with stored expected URL sets
+#     (order ignored); --print-current prints a new table.
+#   - download: format analysis of "yt-dlp -J"; highest resolution video
+#     (also progressive formats with muxed audio, e.g. ZDF 4K HEVC; only the
+#     video stream is used), --max-height, --prefer-codec tie-break.
+#   - All distinct audio tracks (best copy each, preferring the HLS master of
+#     the video); track names from the HLS rendition name in the format_id.
+#     Order: original language, German, other languages alphabetically; within
+#     a language the plain track before audio description & co.
+#     First audio track default, AD flagged visual_impaired.
+#   - Subtitles via yt-dlp (handles HLS subtitle playlists); own parsers for
+#     EBU-TT/TTML and WebVTT (STYLE ::cue classes, <c.color>, <i>) and SRT;
+#     per language one ASS (colours, position, ZDF-like box) + one plain SRT;
+#     same language order as audio, plain before SDH/forced; SDH flagged
+#     hearing_impaired, forced flagged forced. Default subtitle: forced subs
+#     of the default audio language, else German forced (ASS only).
+#     Subtitles without cues are skipped with a warning.
+#   - Output name: spaces -> "_", " - " -> "."; series episodes as
+#     Series.SxxEyy.Episode_Title.mkv (numbers from yt-dlp or the ZDF page).
+#     Existing results (also under older naming schemes, which get renamed)
+#     are skipped.
+#   - Work in ./.tmp/, result moved into place only after a successful mux.
+# ============================================================================
+"""Download a Mediathek video (ZDF etc.) via yt-dlp and build one MKV with:
+
+  * the best video stream
+  * every distinct audio track (best copy each), ordered:
+      original language, German, other languages; plain track before AD
+  * per subtitle language (same language order, original first):
+      ASS (colours kept when an EBU-TT/TTML source exists) + SRT
+
+Usage:
+  mediathek_mkv.py list INDEX_URL [--trailers] [--extras] [--variants]
+                                                  print the play URLs of all videos
+                                                  linked from a ZDF collection/series page
+                                                  or an ARD series page (all seasons,
+                                                  sorted SxxEyy)
+  mediathek_mkv.py list-title INDEX_URL [...]     print the file names list-download
+                                                  would create (no download)
+  mediathek_mkv.py list-download INDEX_URL [opts] download all of them
+  mediathek_mkv.py list-validate [--print-current]
+                                                  run "list" on the built-in test pages
+                                                  and compare with stored results
+  mediathek_mkv.py download [URL] [opts]          download one URL; without URL read
+                                                  URLs line by line from stdin
+  opts: [-o OUT.mkv] [--info-json INFO.json] [--prefer-codec avc1] [--max-height N]
+        [--keep] [--dry-run]
+  (-o and --info-json only for a single download)
+
+Existing results are skipped. Work happens in ./.tmp/, the finished MKV is
+moved into place only after a successful mux.
+
+Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
+"""
+VERSION = 6
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+
+# ---------------------------------------------------------------- languages
+ISO1 = {"de": "deu", "en": "eng", "fr": "fra", "es": "spa", "it": "ita", "nl": "nld",
+        "pl": "pol", "tr": "tur", "ru": "rus", "ar": "ara", "da": "dan", "sv": "swe",
+        "no": "nor", "fi": "fin", "pt": "por", "cs": "ces", "hu": "hun", "el": "ell",
+        "ja": "jpn", "zh": "zho", "ko": "kor", "uk": "ukr"}
+ISO2B = {"ger": "deu", "fre": "fra", "dut": "nld", "cze": "ces", "gre": "ell", "chi": "zho"}
+LANG_NAME = {"deu": "Deutsch", "eng": "English", "fra": "Français", "spa": "Español",
+             "ita": "Italiano", "nld": "Nederlands", "tur": "Türkçe", "pol": "Polski"}
+
+
+def norm_lang(code):
+    if not code:
+        return "und"
+    c = code.lower().replace("_", "-").split("-")[0]
+    return ISO1.get(c) or ISO2B.get(c) or c
+
+
+AD_RE = re.compile(r"audiodeskription|audio.?desc|h[öo]rfassung|\bAD\b", re.I)
+ORIG_RE = re.compile(r"original|\bOV\b|\bOmU\b", re.I)
+
+
+def audio_class(note, lang):
+    """0 original, 1 German, 2 audio description, 3 other"""
+    if AD_RE.search(note or ""):
+        return 2
+    if ORIG_RE.search(note or ""):
+        return 0
+    if lang == "deu":
+        return 1
+    return 3
+
+
+# ---------------------------------------------------------------- selection
+def num(x):
+    return x if isinstance(x, (int, float)) else 0
+
+
+def is_video(f):
+    return f.get("vcodec") not in (None, "none")
+
+
+
+def pick_video(formats, prefer_codec, max_height=None):
+    """Highest resolution wins, even if only offered with muxed audio (ZDF's
+    4K is a progressive HEVC mp4); only its video stream is used.
+    Ties: fps, video-only, preferred codec, main version, bitrate."""
+    vids = [f for f in formats if is_video(f)]
+    if max_height:
+        vids = [f for f in vids if num(f.get("height")) <= max_height] or vids
+    if not vids:
+        sys.exit("no video formats found")
+
+    def key(f):
+        return (num(f.get("height")), num(f.get("fps")), f.get("acodec") == "none",
+                str(f.get("vcodec", "")).startswith(prefer_codec),
+                num(f.get("language_preference")), num(f.get("tbr")))
+    return max(vids, key=key)
+
+
+HLS_AUDIO_NAME = re.compile(r"audio_?\d*-(.+?)(?:-\d+)?$")
+
+
+def track_label(f):
+    """Name of the audio track. For HLS audio renditions yt-dlp puts the
+    EXT-X-MEDIA NAME into the format_id (ZDF: hls-audio0-TV_Ton-11,
+    ARTE: VOA-STA-audio_0-Deutsch__Audiodeskription_); format_note can be
+    misleading there (ARTE puts the stream version into it)."""
+    m = HLS_AUDIO_NAME.search(f.get("format_id") or "")
+    if m:
+        return re.sub(r"_+", " ", m.group(1)).strip()
+    return f.get("format_note") or ""
+
+
+def pick_audio(formats, video):
+    aonly = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") != "none"]
+    # no separate audio: fall back to formats with muxed audio
+    pool = aonly or [f for f in formats if is_video(f) and f.get("acodec") not in (None, "none")]
+    groups = {}
+    for f in pool:
+        lang = norm_lang(f.get("language"))
+        groups.setdefault((lang, track_label(f)), []).append(f)
+
+    vman = video.get("manifest_url")
+    tracks = []
+    for (lang, note), fs in groups.items():
+        # prefer the rendition from the same HLS master as the video, then bitrate
+        best = max(fs, key=lambda f: (f.get("manifest_url") == vman and vman is not None,
+                                      num(f.get("abr")) or num(f.get("tbr")),
+                                      num(f.get("height"))))
+        tracks.append({"fmt": best, "lang": lang, "note": note,
+                       "cls": audio_class(note, lang)})
+    # language order: original language, German, then the rest alphabetically;
+    # within one language the plain track comes before AD & co
+    orig = next((t["lang"] for t in tracks if t["cls"] == 0), None)
+    def lrank(lang):
+        return (0 if lang == orig else 1 if lang == "deu" else 2, lang)
+    tracks.sort(key=lambda t: (lrank(t["lang"]), t["cls"] == 2, t["cls"] != 0,
+                               len(t["note"]), t["note"]))
+    return tracks
+
+
+def subtitle_plan(info, lang_order):
+    subs = info.get("subtitles") or {}
+    plan = []
+    for key, entries in subs.items():
+        if key == "live_chat":
+            continue
+        lang = norm_lang(key)
+        by_ext = {}
+        for e in entries:
+            ext = (e.get("ext") or "").lower()
+            by_ext.setdefault(ext, e)
+        ttml = next((by_ext[x] for x in ("xml", "ttml", "dfxp", "ebutt") if x in by_ext), None)
+        vtt = by_ext.get("vtt")
+        srt = by_ext.get("srt")
+        ass = by_ext.get("ass")
+        if not (ttml or vtt or srt or ass):
+            continue
+        names = " ".join(e.get("name") or "" for e in entries).strip()
+        hay = " ".join(e.get("url", "") for e in entries) + " " + key + " " + names
+        sdh = bool(re.search(r"(^|[_\W])(hoh|sdh|cc|sme|acc)([_\W]|$)|h[öo]rgesch[äa]digt|malentendant", hay, re.I))
+        forced = bool(re.search(r"forced|erzwungen", key + " " + names, re.I)) and not sdh
+        plan.append({"key": key, "lang": lang, "ttml": ttml, "vtt": vtt, "srt": srt,
+                     "ass": ass, "sdh": sdh, "forced": forced, "names": names})
+    rank = {l: i for i, l in enumerate(lang_order)}
+    plan.sort(key=lambda p: (rank.get(p["lang"], len(rank)), p["sdh"] or p["forced"], p["key"]))
+    return plan
+
+
+# ---------------------------------------------------------------- TTML -> ASS
+def local(tag):
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def lattrs(el):
+    return {local(k): v for k, v in el.attrib.items()}
+
+
+NAMED = {"white": "FFFFFF", "black": "000000", "red": "FF0000", "lime": "00FF00",
+         "green": "008000", "blue": "0000FF", "yellow": "FFFF00", "cyan": "00FFFF",
+         "aqua": "00FFFF", "magenta": "FF00FF", "fuchsia": "FF00FF", "gray": "808080",
+         "grey": "808080", "silver": "C0C0C0"}
+
+
+def css_rgb(c):
+    """'#RRGGBB[AA]' / 'rgb(..)' / name -> 'RRGGBB' or None"""
+    if not c:
+        return None
+    c = c.strip().lower()
+    if c.startswith("#") and len(c) in (7, 9):
+        return c[1:7].upper()
+    m = re.match(r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)", c)
+    if m:
+        return "".join(f"{int(v):02X}" for v in m.groups())
+    return NAMED.get(c)
+
+
+def ass_color(rgb):
+    return f"&H{rgb[4:6]}{rgb[2:4]}{rgb[0:2]}&"
+
+
+def ttml_time(t, fps):
+    t = t.strip()
+    m = re.fullmatch(r"(\d+):(\d\d):(\d\d)(?:\.(\d+))?", t)
+    if m:
+        h, mi, s, frac = m.groups()
+        return int(h) * 3600 + int(mi) * 60 + int(s) + (float("0." + frac) if frac else 0)
+    m = re.fullmatch(r"(\d+):(\d\d):(\d\d):(\d+)(?:\.\d+)?", t)
+    if m:
+        h, mi, s, fr = m.groups()
+        return int(h) * 3600 + int(mi) * 60 + int(s) + int(fr) / fps
+    m = re.fullmatch(r"([\d.]+)(h|m|s|ms|f|t)", t)
+    if m:
+        v, u = float(m.group(1)), m.group(2)
+        return {"h": v * 3600, "m": v * 60, "s": v, "ms": v / 1000, "f": v / fps,
+                "t": v / 10_000_000}[u]
+    raise ValueError(f"unsupported TTML time: {t}")
+
+
+def ass_time(s):
+    cs = int(round(s * 100))
+    h, cs = divmod(cs, 360000)
+    m, cs = divmod(cs, 6000)
+    sec, cs = divmod(cs, 100)
+    return f"{h}:{m:02d}:{sec:02d}.{cs:02d}"
+
+
+def ttml_to_events(xml_bytes):
+    """EBU-TT/TTML -> (events, fontsize); see write_ass() for the event format"""
+    root = ET.fromstring(xml_bytes)
+    ra = lattrs(root)
+    fps = float(ra.get("frameRate", 30) or 30)
+    rows = 15
+    if "cellResolution" in ra:
+        try:
+            rows = int(ra["cellResolution"].split()[1])
+        except (IndexError, ValueError):
+            pass
+
+    styles, regions = {}, {}
+    for el in root.iter():
+        n = local(el.tag)
+        a = lattrs(el)
+        ident = a.get("id")
+        if n == "style" and ident:
+            styles[ident] = a
+        elif n == "region" and ident:
+            regions[ident] = a
+
+    def resolve(ids, seen=()):
+        out = {}
+        for sid in (ids or "").split():
+            if sid in seen or sid not in styles:
+                continue
+            st = styles[sid]
+            out.update(resolve(st.get("style"), seen + (sid,)))
+            out.update({k: v for k, v in st.items() if k not in ("id", "style")})
+        return out
+
+    def eff(el, inherited):
+        st = dict(inherited)
+        st.update(resolve(el.get("style")))
+        st.update({k: v for k, v in lattrs(el).items()
+                   if k not in ("id", "style", "region", "begin", "end", "dur", "lang", "space")})
+        return st
+
+    # font size from the default style (percent of a cell)
+    fontsize = 54
+    body = next((e for e in root.iter() if local(e.tag) == "body"), None)
+    if body is None:
+        raise ValueError("no TTML body")
+
+    events = []
+
+    def collect(p, st_in, begin_off):
+        a = lattrs(p)
+        st = eff(p, st_in)
+        if "begin" not in a or not ("end" in a or "dur" in a):
+            return
+        b = ttml_time(a["begin"], fps) + begin_off
+        e = ttml_time(a["end"], fps) + begin_off if "end" in a else b + ttml_time(a["dur"], fps)
+        segs = []
+
+        def walk(el, s):
+            if el.text:
+                segs.append((css_rgb(s.get("color")), el.text))
+            for ch in el:
+                if local(ch.tag) == "br":
+                    segs.append(None)
+                else:
+                    walk(ch, eff(ch, s))
+                if ch.tail:
+                    segs.append((css_rgb(s.get("color")), ch.tail))
+        walk(p, st)
+
+        lines, cur = [], []
+        for sg in segs + [None]:
+            if sg is None:
+                lines.append(cur)
+                cur = []
+            else:
+                cur.append(sg)
+        out_lines = []
+        for ln in lines:
+            ln = [(c, re.sub(r"\s+", " ", t)) for c, t in ln]
+            while ln and not ln[0][1].strip():
+                ln.pop(0)
+            while ln and not ln[-1][1].strip():
+                ln.pop()
+            if not ln:
+                continue
+            ln[0] = (ln[0][0], ln[0][1].lstrip())
+            ln[-1] = (ln[-1][0], ln[-1][1].rstrip())
+            out_lines.append(ln)
+        if not out_lines:
+            return
+
+        align = st.get("textAlign", "center")
+        reg = regions.get(p.get("region") or st.get("region") or "", {})
+        top = reg.get("displayAlign") == "before"
+        an = {"left": 1, "start": 1, "center": 2, "right": 3, "end": 3}.get(align, 2) + (6 if top else 0)
+        events.append((b, e, an, [[(c, t, False) for c, t in ln] for ln in out_lines]))
+
+    def descend(el, st, off):
+        for ch in el:
+            n = local(ch.tag)
+            if n == "p":
+                collect(ch, st, off)
+            elif n in ("div", "body"):
+                a = lattrs(ch)
+                o = off + (ttml_time(a["begin"], fps) if "begin" in a else 0)
+                descend(ch, eff(ch, st), o)
+
+    bst = eff(body, {})
+    for d in body.iter():
+        if local(d.tag) == "div":
+            fs = eff(d, bst).get("fontSize", "")
+            m = re.fullmatch(r"([\d.]+)%", fs.strip()) if fs else None
+            if m:
+                fontsize = max(30, min(80, round(1080 / rows * float(m.group(1)) / 100)))
+            break
+    descend(body, bst, 0.0)
+    events.sort(key=lambda x: x[0])
+    return events, fontsize
+
+
+# ---------------------------------------------------------------- WebVTT / SRT
+VTT_TS = re.compile(r"(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})")
+
+
+def vtt_time(t):
+    m = VTT_TS.fullmatch(t.strip())
+    if not m:
+        raise ValueError(t)
+    h, mi, sec, frac = m.groups()
+    return int(h or 0) * 3600 + int(mi) * 60 + int(sec) + int(frac.ljust(3, "0")) / 1000
+
+
+def vtt_to_events(text):
+    """WebVTT (incl. STYLE ::cue(.class){color:..}, <c.class>, <i>) or SRT -> events"""
+    import html
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    classes, events = {}, []
+    for blk in re.split(r"\n[ \t]*\n", text):
+        lines = blk.strip("\n").split("\n")
+        first = lines[0].strip() if lines else ""
+        if not first or first.startswith(("WEBVTT", "NOTE", "REGION")):
+            continue
+        if first.startswith("STYLE"):
+            for sel, body in re.findall(r"::cue\(([^)]*)\)\s*\{([^}]*)\}", "\n".join(lines[1:])):
+                m = re.search(r"(?<![-\w])color\s*:\s*([^;]+)", body)
+                rgb = css_rgb(m.group(1)) if m else None
+                if rgb:
+                    for cls in re.findall(r"\.([\w-]+)", sel):
+                        classes[cls] = rgb
+            continue
+        ti = next((i for i, l in enumerate(lines) if "-->" in l), None)
+        if ti is None:
+            continue
+        m = re.match(r"\s*(\S+)\s+-->\s+(\S+)(.*)", lines[ti])
+        try:
+            b, e = vtt_time(m.group(1)), vtt_time(m.group(2))
+        except (ValueError, AttributeError):
+            continue
+        settings = dict(re.findall(r"([\w-]+):(\S+)", m.group(3)))
+        out = []
+        col, it, stack = None, False, []
+        for raw in lines[ti + 1:]:
+            segs = []
+            for tok in re.split(r"(<[^>]*>)", raw):
+                if not tok:
+                    continue
+                if tok.startswith("<"):
+                    inner = tok[1:-1].strip()
+                    if inner.startswith("/"):
+                        if stack:
+                            col, it = stack.pop()
+                        continue
+                    tm = re.match(r"([a-zA-Z]+)((?:\.[\w-]+)*)", inner)
+                    if not tm:          # <00:00:01.000> karaoke timestamps etc.
+                        continue
+                    stack.append((col, it))
+                    if tm.group(1).lower() == "i":
+                        it = True
+                    for cls in tm.group(2).split(".")[1:]:
+                        rgb = classes.get(cls) or (None if cls.startswith("bg") else css_rgb(cls))
+                        if rgb:
+                            col = rgb
+                    if tm.group(1).lower() == "font":
+                        fm = re.search(r'color\s*=\s*"?([^" >]+)', inner)
+                        if fm and css_rgb(fm.group(1)):
+                            col = css_rgb(fm.group(1))
+                    continue
+                segs.append((col, html.unescape(tok), it))
+            segs = [(c, re.sub(r"\s+", " ", t), i) for c, t, i in segs]
+            while segs and not segs[0][1].strip():
+                segs.pop(0)
+            while segs and not segs[-1][1].strip():
+                segs.pop()
+            if segs:
+                segs[0] = (segs[0][0], segs[0][1].lstrip(), segs[0][2])
+                segs[-1] = (segs[-1][0], segs[-1][1].rstrip(), segs[-1][2])
+                out.append(segs)
+        if not out:
+            continue
+        an = {"start": 1, "left": 1, "end": 3, "right": 3}.get(settings.get("align", ""), 2)
+        line = settings.get("line", "").split(",")[0]
+        if (line.endswith("%") and float(line[:-1] or 100) < 50) or re.fullmatch(r"\d+", line or "x"):
+            an += 6
+        ev = (b, e, an, out)
+        if not events or events[-1] != ev:      # merged HLS segments may repeat cues
+            events.append(ev)
+    events.sort(key=lambda x: x[0])
+    return events
+
+
+# ---------------------------------------------------------------- writers
+# event: (begin_s, end_s, ass_alignment, lines); line: [(rgb or None, text, italic), ...]
+def write_ass(events, title="Subtitles", fontsize=54):
+    hdr = (
+        "[Script Info]\n"
+        f"Title: {title}\n"
+        "ScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,Verdana,{fontsize},&H00FFFFFF,&H00FFFFFF,&H3D000000,&H3D000000,"
+        "0,0,0,0,100,100,0,0,3,4,0,2,192,192,108,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    out = []
+    for b, e, an, lines in events:
+        text, cur, curit = [] if an == 2 else ["{\\an%d}" % an], None, False
+        for i, ln in enumerate(lines):
+            if i:
+                text.append(r"\N")
+            for col, t, it in ln:
+                col, tags = col or "FFFFFF", ""
+                if col != cur:
+                    if not (cur is None and col == "FFFFFF"):
+                        tags += "\\c" + ass_color(col)
+                    cur = col
+                if it != curit:
+                    tags += "\\i1" if it else "\\i0"
+                    curit = it
+                if tags:
+                    text.append("{" + tags + "}")
+                text.append(t.replace("\\", "\u29F5").replace("{", "(").replace("}", ")"))
+        out.append(f"Dialogue: 0,{ass_time(b)},{ass_time(e)},Default,,0,0,0,,{''.join(text)}")
+    return hdr + "\n".join(out) + "\n"
+
+
+def write_srt(events):
+    def ts(x):
+        ms = int(round(x * 1000))
+        h, ms = divmod(ms, 3600000)
+        m, ms = divmod(ms, 60000)
+        s, ms = divmod(ms, 1000)
+        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+    out = []
+    for n, (b, e, an, lines) in enumerate(events, 1):
+        txt = "\n".join("".join(f"<i>{t}</i>" if it else t for c, t, it in ln) for ln in lines)
+        out.append(f"{n}\n{ts(b)} --> {ts(e)}\n{txt}\n")
+    return "\n".join(out)
+
+
+def ttml_to_ass(xml_bytes, title="Subtitles"):
+    events, fontsize = ttml_to_events(xml_bytes)
+    return write_ass(events, title, fontsize)
+
+
+# ---------------------------------------------------------------- helpers
+def run(cmd, **kw):
+    print("+ " + " ".join(cmd if len(cmd) < 40 else cmd[:40] + ["..."]), file=sys.stderr)
+    subprocess.run(cmd, check=True, **kw)
+
+
+def ffmpeg_convert(src, dst):
+    run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), str(dst)])
+    return dst
+
+
+def safe_name(s):
+    s = s.replace("/", "-").replace(":", " -")
+    s = re.sub(r"[^\w .,()'&+\-]+", "_", s, flags=re.UNICODE).strip(" ._")
+    return re.sub(r"\s+", " ", s) or "video"
+
+
+def episode_info(info, url):
+    """(series, season, episode); numbers from yt-dlp, else from the ZDF page
+    or the ARD URL slug (...-s01-e02)"""
+    series = info.get("series")
+    season, episode = info.get("season_number"), info.get("episode_number")
+    page = info.get("webpage_url") or url or ""
+    if (season is None or episode is None) and "zdf.de/" in page and "/serien/" in page:
+        try:
+            n = zdf_episode_numbers(http_get(page), page.rstrip("/").rsplit("/", 1)[-1])
+            if n:
+                season, episode = n
+        except Exception as e:
+            print(f"warning: no episode info from {page}: {e}", file=sys.stderr)
+    if (season is None or episode is None) and "ardmediathek.de/" in page:
+        m = ARD_VIDEO_RE.search(page)
+        em = ARD_EP_RE.search(m.group(2)) if m else None
+        if em:
+            season, episode = int(em.group(1)), int(em.group(2))
+    if season is None or episode is None:
+        return series, None, None
+    if not series:
+        m = re.search(r"/serien/([a-z0-9-]+?)(?:-\d+)?/", page) or \
+            re.search(r"ardmediathek\.de/video/([a-z0-9-]+)/", page)
+        if m:
+            series = " ".join(w.capitalize() for w in m.group(1).split("-"))
+    return series, int(season), int(episode)
+
+
+def episode_title(title, series):
+    """Episode title without what the filename already says: the series name,
+    "Folge N", "Staffel N", "Episode N", "Season N", "S01E02", "(3/8)".
+    ARD titles like "Folge 1 · Staffel 2 | Babylon Berlin" become ""."""
+    t = title or ""
+    if series:
+        t = re.sub(re.escape(series), " | ", t, flags=re.I)
+    t = re.sub(r"\b(Folge|Episode|Staffel|Season)\s*\d+\b", " | ", t, flags=re.I)
+    t = re.sub(r"\bS\d{1,3}\s*/?\s*E\d{1,4}\b", " | ", t, flags=re.I)
+    t = re.sub(r"\(\s*\d+\s*/\s*\d+\s*\)", " | ", t)
+    t = re.sub(r"[(\[][\s·•|:,;/\-–—]*[)\]]", " | ", t)     # brackets emptied above
+    sep = r"[\s·•|:,;/\-–—]+"
+    parts = [re.sub("^" + sep + "|" + sep + "$", "", x) for x in re.split(r"\s*[·•|]\s*", t)]
+    parts = [x for x in parts if re.search(r"\w", x)]
+    return " - ".join(parts)
+
+
+def file_name(title):
+    """'James Bond 007 - Casino Royale' -> 'James_Bond_007.Casino_Royale';
+    separators " | ", " · ", " • ", " – ", " — " count like " - " """
+    t = re.sub(r"\s*[|·•]\s*|\s+[–—]\s+", " - ", title or "")
+    s = safe_name(t).replace(" - ", ".")
+    return re.sub(r"\.{2,}", ".", s.replace(" ", "_")).strip("._") or "video"
+
+
+def file_name_v3(title):
+    """file_name() of versions 1-4 (for renaming old files)"""
+    s = safe_name(title).replace(" - ", ".")
+    return re.sub(r"\.{2,}", ".", s.replace(" ", "_"))
+
+
+def describe(f):
+    return " ".join(str(x) for x in (f.get("format_id"), f.get("resolution"),
+                                     f.get("fps") and f"{f['fps']:g}fps", f.get("vcodec"),
+                                     f.get("tbr") and f"{f['tbr']:.0f}k") if x)
+
+
+# ---------------------------------------------------------------- ZDF index pages
+ZDF = "https://www.zdf.de"
+# /filme/<slug>-movie-NNN, relative or absolute, possibly inside escaped JSON
+MOVIE_RE = re.compile(r'(?:https://www\.zdf\.de)?(/filme/[a-z0-9-]+-movie-\d+)(?![a-z0-9/-])')
+# "heroVideo":{"canonical":"<video-slug>"  (quotes may be backslash-escaped)
+CANON_RE = re.compile(r'heroVideo\\*"\s*:\s*\{\\*"canonical\\*"\s*:\s*\\*"([a-z0-9-]+)')
+# direct video links: /video/<section>/<parent>/<video> or /play/...
+DIRECT_RE = re.compile(r'(?:https://www\.zdf\.de)?/(?:video|play)/([a-z]+/[a-z0-9-]+/[a-z0-9-]+)(?![a-z0-9/-])')
+# fallback: tracking target_url .../video/filme/<movie>/<video>
+TARGET_RE = re.compile(r'zdf\.de/(?:video|play)(/filme/[a-z0-9-]+-movie-\d+)/([a-z0-9-]+)')
+
+
+def http_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def zdf_play_url(movie_path):
+    try:
+        html = http_get(ZDF + movie_path)
+    except Exception as e:
+        print(f"warning: {movie_path}: {e}", file=sys.stderr)
+        return None
+    m = CANON_RE.search(html)
+    if m:
+        return f"{ZDF}/play{movie_path}/{m.group(1)}"
+    for mp, vid in TARGET_RE.findall(html):
+        if mp == movie_path:
+            return f"{ZDF}/play{movie_path}/{vid}"
+    print(f"warning: {movie_path}: no video id found", file=sys.stderr)
+    return None
+
+
+EPINFO_RE = re.compile(r'"episodeInfo":\{([^}]*)\}')
+SEASONS_RE = re.compile(r'"number":(\d+),"title":"[^"]*","countEpisodes"')
+
+
+def zdf_episode_numbers(html, slug):
+    """(season, episode) of video <slug> from its ZDF page, or None"""
+    html = html.replace('\\"', '"')
+    pos = html.find('"canonical":"%s"' % slug)
+    m = EPINFO_RE.search(html, pos, pos + 20000) if pos >= 0 else None
+    if m:
+        info = m.group(1)
+    else:
+        infos = list(dict.fromkeys(EPINFO_RE.findall(html)))
+        info = infos[0] if len(infos) == 1 else ""
+    sm = re.search(r'"seasonNumber":(\d+)', info)
+    em = re.search(r'"episodeNumber":(\d+)', info)
+    return (int(sm.group(1)), int(em.group(1))) if sm and em else None
+
+
+def zdf_play_urls(index_url, trailers=False, extras=False):
+    """Play URLs of all videos on a ZDF index page (collection, series, ...).
+    Direct /video/ or /play/ links are used as they are; /filme/...-movie-NNN
+    pages without such a link are resolved by fetching the movie page.
+    Series pages: all seasons are fetched (?staffel=N), only numbered episodes
+    are kept (extras need --extras) and the result is sorted by season/episode."""
+    from concurrent.futures import ThreadPoolExecutor
+    base = index_url.split("?")[0].split("#")[0]
+    is_series = "/serien/" in base
+    html = http_get(index_url)
+    pages = [html]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        if is_series:
+            seasons = list(dict.fromkeys(SEASONS_RE.findall(html.replace('\\"', '"'))))
+            if len(seasons) > 1:
+                print(f"series: {len(seasons)} seasons", file=sys.stderr)
+                pages += list(ex.map(lambda n: http_get(f"{base}?staffel={n}"), seasons))
+        urls, parents = [], set()
+        for page in pages:
+            for path in dict.fromkeys(DIRECT_RE.findall(page)):
+                section, parent, slug = path.split("/")
+                if not trailers and slug.startswith("trailer"):
+                    continue
+                u = f"{ZDF}/play/{path}"
+                if u not in urls:
+                    urls.append(u)
+                    parents.add(f"/{section}/{parent}")
+        movies = [m for m in dict.fromkeys(MOVIE_RE.findall(html)) if m not in parents]
+        urls += [u for u in ex.map(zdf_play_url, movies) if u and u not in urls]
+
+        if is_series and urls:
+            def numbers(u):
+                try:
+                    return zdf_episode_numbers(http_get(u), u.rstrip("/").rsplit("/", 1)[-1])
+                except Exception:
+                    return None
+            nums = list(ex.map(numbers, urls))
+            numbered = sorted((n, u) for n, u in zip(nums, urls) if n)
+            if numbered:            # a series with episode numbers
+                rest = [u for n, u in zip(nums, urls) if not n]
+                keep = [u for u in rest if extras or (trailers and "/trailer" in u)]
+                for u in rest:
+                    if u not in keep:
+                        print(f"skipped (no episode number, use --extras): {u}", file=sys.stderr)
+                urls = [u for n, u in numbered] + keep
+                print(f"series: {len(numbered)} episodes", file=sys.stderr)
+    if not urls:
+        print(f"warning: no video links found in {index_url}", file=sys.stderr)
+    return urls
+
+
+# ---------------------------------------------------------------- ARD index pages
+ARD = "https://www.ardmediathek.de"
+ARD_SEASON_RE = re.compile(r'/serie/([a-z0-9-]+)/staffel-(\d+)/([A-Za-z0-9_=-]+)/(\d+)')
+ARD_VIDEO_RE = re.compile(r'/video/([a-z0-9-]+)/([a-z0-9-]+)/([a-z0-9-]+)/([A-Za-z0-9_=-]+)(?![A-Za-z0-9_=/-])')
+ARD_EP_RE = re.compile(r'-s(\d+)-e(\d+)(?:-([a-z-]+))?$')
+ARD_VARIANT_RE = re.compile(r'-(audiodeskription|mit-gebaerdensprache|gebaerdensprache|'
+                            r'originalversion|omu|klare-sprache|hoerfassung)$')
+
+
+def video_key(url):
+    """ID used to compare/deduplicate play URLs: last path component"""
+    return url.split("?")[0].split("#")[0].rstrip("/").rsplit("/", 1)[-1]
+
+
+def ard_ytdlp_entries(index_url):
+    """flat playlist entries yt-dlp finds for an ARD series/season URL"""
+    try:
+        r = subprocess.run(["yt-dlp", "--flat-playlist", "-J", "--no-warnings", index_url],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode:
+            raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else r.returncode)
+        out, todo = [], [json.loads(r.stdout)]
+        while todo:
+            e = todo.pop(0)
+            if e.get("entries"):
+                todo[0:0] = [x for x in e["entries"] if x]
+            elif e.get("url") or e.get("webpage_url"):
+                out.append(e)
+        return out
+    except Exception as e:
+        print(f"warning: yt-dlp listing failed for {index_url}: {e}", file=sys.stderr)
+        return []
+
+
+def ard_play_urls(index_url, trailers=False, extras=False, variants=False):
+    """Episodes of an ARD Mediathek series: yt-dlp's flat playlist plus the
+    videos linked from all season pages (yt-dlp misses specials). Episode
+    numbers come from the URL slug (...-s05-e09); audio description and sign
+    language versions are separate videos on ARD (kept only with --variants);
+    specials (no episode number) are kept, trailers only with --trailers."""
+    from concurrent.futures import ThreadPoolExecutor
+    html = http_get(index_url)
+    m = ARD_SEASON_RE.search(index_url) or re.search(r'/serie/([a-z0-9-]+)/', index_url)
+    show = m.group(1) if m else None
+    own = ARD_SEASON_RE.search(index_url)
+    seasons = list(dict.fromkeys(m.group(0) for m in ARD_SEASON_RE.finditer(html)
+                                 if (show is None or m.group(1) == show)
+                                 and not (own and m.group(0) == own.group(0))))
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        pages = [html] + list(ex.map(lambda p: http_get(ARD + p), seasons))
+    if len(seasons) > 1:
+        print(f"ard: {len(seasons)} season pages", file=sys.stderr)
+
+    found = {}          # key -> (url, slug, entry numbers or None)
+    for page in pages:
+        for mm in ARD_VIDEO_RE.finditer(page):
+            vshow, slug, chan, vid = mm.groups()
+            if show and vshow != show:
+                continue
+            found.setdefault(vid, (ARD + mm.group(0), slug, None))
+    yt = ard_ytdlp_entries(index_url)
+    n_yt = 0
+    for e in yt:
+        u = e.get("url") or e.get("webpage_url")
+        k = video_key(u)
+        n_yt += 1
+        if k not in found:
+            mm = ARD_VIDEO_RE.search(u)
+            nums = (e.get("season_number"), e.get("episode_number"))
+            found[k] = (u, mm.group(2) if mm else "", nums if None not in nums else None)
+
+    episodes, specials, skipped = [], [], {"variant": 0, "trailer": 0}
+    for k, (u, slug, nums) in found.items():
+        if ARD_VARIANT_RE.search(slug) and not variants:
+            skipped["variant"] += 1
+            continue
+        if slug.startswith("trailer") and not trailers:
+            skipped["trailer"] += 1
+            continue
+        em = ARD_EP_RE.search(slug)
+        if em:
+            episodes.append(((int(em.group(1)), int(em.group(2)), em.group(3) or ""), u))
+        elif nums:
+            episodes.append(((int(nums[0]), int(nums[1]), ""), u))
+        else:
+            specials.append(u)
+    episodes.sort()
+    print(f"ard: yt-dlp {n_yt} entries; {len(episodes)} episodes, {len(specials)} specials"
+          f", skipped {skipped['variant']} AD/DGS versions (--variants)"
+          f" and {skipped['trailer']} trailers (--trailers)", file=sys.stderr)
+    urls = [u for _, u in episodes] + specials
+    if not urls:
+        print(f"warning: no video links found in {index_url}", file=sys.stderr)
+    return urls
+
+
+def index_play_urls(index_url, trailers=False, extras=False, variants=False):
+    if "ardmediathek.de/" in index_url:
+        return ard_play_urls(index_url, trailers, extras, variants)
+    return zdf_play_urls(index_url, trailers, extras)
+
+
+# ---------------------------------------------------------------- list-validate
+# Expected "list" results (order does not matter, compared by video ID).
+# Regenerate an entry with
+#   mediathek_mkv.py list-validate --print-current
+VALIDATE = {
+    "https://www.zdf.de/james-bond-filme-collection-100": [
+        "https://www.zdf.de/play/filme/james-bond-007---der-spion-der-mich-liebte-movie-100/james-bond-007---der-spion-der-mich-liebte-100",
+        "https://www.zdf.de/play/filme/james-bond-007---im-geheimdienst-ihrer-majestaet-movie-100/james-bond-007---im-geheimdienst-ihrer-majestaet-102",
+        "https://www.zdf.de/play/filme/james-bond-007---goldfinger-movie-100/james-bond-007---goldfinger-102",
+        "https://www.zdf.de/play/filme/james-bond-007---skyfall-movie-100/james-bond-007---skyfall-102",
+        "https://www.zdf.de/play/filme/james-bond-007---goldeneye-movie-100/james-bond-007---goldeneye-102",
+        "https://www.zdf.de/play/filme/james-bond-007---casino-royale-movie-102/james-bond-007---casino-royale-104",
+        "https://www.zdf.de/play/filme/james-bond-007---ein-quantum-trost-movie-100/james-bond-007---ein-quantum-trost-102",
+        "https://www.zdf.de/play/filme/james-bond-007---spectre-movie-100/james-bond-007---spectre-102",
+        "https://www.zdf.de/play/filme/james-bond-007---der-morgen-stirbt-nie-movie-100/james-bond-007---der-morgen-stirbt-nie-102",
+        "https://www.zdf.de/play/filme/james-bond-007---die-welt-ist-nicht-genug-movie-100/james-bond-007---die-welt-ist-nicht-genug-102",
+        "https://www.zdf.de/play/filme/james-bond-007---stirb-an-einem-anderen-tag-movie-100/james-bond-007---stirb-an-einem-anderen-tag-102",
+        "https://www.zdf.de/play/filme/james-bond-007---der-hauch-des-todes-movie-100/james-bond-007---der-hauch-des-todes-100",
+        "https://www.zdf.de/play/filme/james-bond-007---lizenz-zum-toeten-movie-100/james-bond-007---lizenz-zum-toeten-100",
+        "https://www.zdf.de/play/filme/james-bond-007---leben-und-sterben-lassen-movie-100/james-bond-007---leben-und-sterben-lassen-100",
+        "https://www.zdf.de/play/filme/james-bond-007---der-mann-mit-dem-goldenen-colt-movie-100/james-bond-007---der-mann-mit-dem-goldenen-colt-102",
+        "https://www.zdf.de/play/filme/james-bond-007---moonraker---streng-geheim-movie-100/james-bond-007---moonraker---streng-geheim-100",
+        "https://www.zdf.de/play/filme/james-bond-007---in-toedlicher-mission-movie-100/james-bond-007---in-toedlicher-mission-100",
+        "https://www.zdf.de/play/filme/james-bond-007---octopussy-movie-100/james-bond-007---octopussy-102",
+        "https://www.zdf.de/play/filme/james-bond-007---im-angesicht-des-todes-movie-100/james-bond-007---im-angesicht-des-todes-102",
+        "https://www.zdf.de/play/filme/james-bond-007---jagt-dr-no-movie-100/james-bond-007---jagt-dr-no-102",
+        "https://www.zdf.de/play/filme/james-bond-007---liebesgruesse-aus-moskau-movie-100/james-bond-007---liebesgruesse-aus-moskau-102",
+        "https://www.zdf.de/play/filme/james-bond-007---feuerball-movie-100/james-bond-007---feuerball-102",
+        "https://www.zdf.de/play/filme/james-bond-007---man-lebt-nur-zweimal-movie-100/james-bond-007---man-lebt-nur-zweimal-102",
+        "https://www.zdf.de/play/filme/james-bond-007---diamantenfieber-movie-100/james-bond-007---diamantenfieber-102",
+        "https://www.zdf.de/play/filme/james-bond-007---sag-niemals-nie-movie-100/james-bond-007---sag-niemals-nie-100",
+    ],
+    "https://www.zdf.de/serien/ludwig-moerderische-raetsel-100": [
+        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-ein-hilferuf-aus-cambridge-100",
+        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-wo-steckt-peter-williams-100",
+        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-stadtfuehrung-mit-todesfolge-100",
+        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-das-baustellen-rueckwaerts-schachmatt-100",
+        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-mord-von-geisterhand-100",
+        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-lucy-das-blutige-messer-und-eine-leiche-100",
+    ],
+    "https://www.zdf.de/serien/doppelhaushaelfte-102": [
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/chancengleichheit-102",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/gut-fuer-die-nachbarschaft-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/schall-und-rauch-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/brian-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/vorrundenaus-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/die-kamera-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/mediation-102",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/schoenebuntefelde-achtteilige-comedyserie-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/frida-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/golfkrieg-102",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/verpasste-chancen-110",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/amour-fou-106",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/invasion-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/meta-110",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/werwolf-mafia-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/nacht-in-finsterfelde-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/gender-pay-gap-104",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/die-zone-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/hausaufgaben-106",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/omerta-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/immer-aerger-mit-oma-thuy-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/vaeter-102",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/work-life-balance-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/der-traum-ist-aus-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/der-switch-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/neue-nachbarn-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/roccos-rache-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/ortsversteher-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/therapie-102",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/tausend-mal-beruehrt-112",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/cultural-heritage-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/money-talks-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/schoene-bescherung-110",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/daily-drama-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/erben-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/musical-102",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/zurueck-in-die-gegenwart-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/ueberfall-120",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/mann-aus-schoenefelde-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/ufo-110",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/fahrerlaubnis-104",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/roadtrip-100",
+        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/das-ende-108",
+    ],
+    "https://www.ardmediathek.de/serie/babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1": [
+        # 49 episodes S01E01..S05E09 (S05E09: documentary) + 3 specials; compared by ID
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9kZmM3MWZjNS1iNzRlLTRhNzktODVhYy1jOTczYjBiZWMyNWRfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8zYTc4YzI5Mi1mMTRiLTQxY2ItOGJkZi1iOWVjM2NlMzFhNDBfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS85Y2VmZGM5OC1lN2JkLTRhYTctOTQ3YS00NDRhNmRkNDVlM2FfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9kMjYxYzNhYi03YmM5LTQ3MGYtOTcyNC1iYzcxYzk3OWRjN2JfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8yZjlkN2JkNC1hZTk2LTRhNzItYThjMC1lYTgwNDUwNzBlNjJfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS80YWY0NGFlMS0yYWM1LTQ2NjQtODg3ZS1kZjAzM2Y0NTZmNDNfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8wMWQzYmQ4YS02N2Y3LTQ2NDgtYWE0OC01MDA0YjJiNjEyYWZfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9hZDg0MzhkOC1jYzQxLTRmMDEtODZhYS1mMWIwNjllZTU2ZmJfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS83NjlkNjZkOC1iNjM2LTQyNmItODNmZC0yZjkxZDI5MGI4MWFfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS80YzE0NjYyZS1iNGQ3LTRiZWEtOGQ3MS03MmEzNGYzYzg4NGNfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS82NzhlZWIzZi01MmVmLTRkMjMtYjg0Ny02YWY3YzI4YWU1MzVfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9mNjY5OThkYi1lN2YwLTRiMTMtYTU3Ni03NjRmYzQzZWNlZGRfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS85YzVmNmIxMS0zNDYzLTQxN2EtOTFkNS01MGQxMzA0ZWMwYmRfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS80NGJjNWM3MS1kNmRlLTRiYmItODA1Yi04MzIyMDY0ODc4NmVfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8wNGZlZTc1ZS0yOTE1LTQyZjEtYTE4Yi1mNWM3OWFlZTZiZjFfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8xYjI4Mzg3YS1mZGMxLTQxMDktOWFhMS02NzAzNDgxMjcxMjRfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9jZGU1MmVlNy02YjM3LTQ3ZWItYmFjZC0zYmY0ZWU1YzljMDVfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS84MzUxZTYwZC1lMjMwLTQyODctYTU2ZC1lNDE1MTkxNjNiNjBfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9hY2YyYTQyOS0zMjNmLTRiYzAtYTJmYS1kMGZjZWFjYzkxZGVfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8xOGIzM2ZiNy1iYzcyLTQ3ZDktYWY2Ni04NGUyMGIyMDM4NWZfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8xNmJmNjEzNC1jMmZhLTRkYjMtYjdlOS04NDNkNzgwMjY4OGRfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS85ZmUxZDFmYS1lMjA1LTQ5MzktYjM4Mi05MzI2YjM5ZDlmMmNfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9mNzNiODQ2Yy00MWRlLTQyMTUtOWQwYi05MWFlMmNlNGZjMzlfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9iMGQ1NTBiYS04YjVkLTQ4OTAtOGYyYi1iMTg2MjAyNmE4MjFfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9mYzUyODljYi0xYjZkLTQyN2ItODI5MS1lZjE2NzAzMzQwMDVfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS84YjdhZTlkZS03NDUzLTQ1ZjctYWJlZi01MDgwNGNhMzExMDdfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8yZTc4OTNlOS1hZDY2LTQwMDgtODA3OC1hYmQxOTEzMzI0MzlfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS84NTNjNGFmMS1jMGEyLTQzNmMtYTU5Mi00YmQzZDdjMzFiODFfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9jYWFkY2E2My00YzUxLTRiNmMtYmY1NS1mN2ZkMTllNWNmZTlfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9kNTQ5MThiYS02OTkwLTQzMjktOTEzYy04OWRiMzhmMjE4MGVfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8wNTc3ZmY5YS03YTBkLTQ4ZjItYmE3Yi1iMDMyYWViYzA1ZGNfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS83M2VjNDc5NS1jNzY0LTQxMGItOWVkYS02NjMxMmY0MWRhYmFfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9mYjBlMTg5Mi02MTkyLTRhYWQtYTJjMS0xMmM4YTI5NTBjMzNfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS83MjA0Njg5ZS0yOGI1LTRlNjgtODYwMS0xOTJiNjkzYjUzM2JfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS80NTk5NzI4NS0yNDM4LTQ5YzEtYjE0YS0xZGY4MTY1MTZmN2NfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9lZTBmZTZhZi1lM2U5LTQzMjAtODIwNC1iZmQ5NmIzYjk5ZWVfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8zOTFlMjE3MS1lYjA3LTRmYjktYTEzZi0zMTg2NWJmNTIyYTBfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9lMzI5YzYyZi1mN2E5LTQwMmItODQ2Mi00MDM5ZGVjNjI5NzhfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9jMjRmOThmZi1iYjQ4LTRjZmQtODRiYi0zNGYyYzM0MTM1NzJfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8zNzg3ZDNhYS1jZGZmLTQ5N2UtYTkwZC0xYTViMWZiNDRmNmNfZ2FuemVTZW5kdW5n",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEX2I3NWI0M2E1LTUyNTgtNDczMi1hZmUxLTAzYTkzYzNhNDg2MF9nYW56ZVNlbmR1bmc",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzJhZWVhZjY3LWZmNDQtNGFjMy04MjI3LTVkZTE0MjRhZWMyZV9nYW56ZVNlbmR1bmc",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzVmYTZmYjViLTZjODUtNDRjYS1hNDUwLWFjMTIwYzIzYjFlN19nYW56ZVNlbmR1bmc",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzRkYWYyZGQ1LTMxMmEtNGU4Zi05ZTRhLTMwYjQ1MTU5NmM0ZF9nYW56ZVNlbmR1bmc",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEX2QyMjczMDRmLWMyYzctNDYzNC1iYmYzLWE5OTZlNTAxZDE3N19nYW56ZVNlbmR1bmc",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEX2Q4ZGM1ODYzLWE2NDUtNDgxNy04Y2VmLTNjYzYyZmY1NzdlYl9nYW56ZVNlbmR1bmc",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzhjYzZkMTljLWM2YmQtNDcyZi1iODQ5LTEzNmI5ZDdlYjExYV9nYW56ZVNlbmR1bmc",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzU2NTVlMzExLWVlYzUtNGExYy05OGZiLThmZDA3Mjc3ZTEwMF9nYW56ZVNlbmR1bmc",
+        "https://www.ardmediathek.de/video/Y3JpZDovL3N3ci5kZS9hZXgvbzIzNDkyMDY",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS92aWRlby1ERUctLTMxNzg1OQ",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS92aWRlby0xNjc3MQ",
+        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS92aWRlby0xNDc2",
+    ],
+}
+
+
+def list_validate(print_current=False):
+    failed = 0
+    current = {}
+    for index_url, expected in VALIDATE.items():
+        try:
+            got = index_play_urls(index_url)
+        except Exception as e:
+            print(f"FAIL  {index_url}: {e}")
+            failed += 1
+            continue
+        current[index_url] = got
+        # compare by video ID (last path component), so URL spellings may differ
+        gk = {video_key(u): u for u in got}
+        ek = {video_key(u): u for u in expected}
+        missing = sorted(ek[k] for k in set(ek) - set(gk))
+        extra = sorted(gk[k] for k in set(gk) - set(ek))
+        dups = len(got) - len(gk)
+        if missing or extra or dups:
+            failed += 1
+            print(f"FAIL  {index_url}  (expected {len(set(expected))}, got {len(set(got))})")
+            for u in missing:
+                print(f"   missing: {u}")
+            for u in extra:
+                print(f"   extra  : {u}")
+            if dups:
+                print(f"   {dups} duplicate video(s) in output")
+        else:
+            print(f"OK    {index_url}  ({len(got)} URLs)")
+    if print_current:
+        print("VALIDATE = {")
+        for k, v in current.items():
+            print(f"    {k!r}: [")
+            for u in v:
+                print(f"        {u!r},")
+            print("    ],")
+        print("}")
+    print(f"{len(VALIDATE) - failed} ok, {failed} failed")
+    return 1 if failed else 0
+
+
+# ---------------------------------------------------------------- output names
+def output_stem(info, url, ep=None):
+    """(file name without .mkv, [older names]) for a yt-dlp info dict"""
+    title = info.get("title") or info.get("id") or "video"
+    series, season, episode = ep or episode_info(info, url)
+    legacy = [safe_name(title), file_name_v3(title)]
+    if season is None or episode is None:
+        return file_name(title), legacy
+    prefix = (file_name(series) + "." if series else "") + f"S{season:02d}E{episode:02d}"
+    ep_title = episode_title(title, series)
+    old_t = title                       # naming of version 2
+    if series and old_t.lower().startswith(series.lower() + " - "):
+        old_t = old_t[len(series) + 3:]
+    legacy.append(prefix + "." + file_name_v3(old_t))
+    return prefix + ("." + file_name(ep_title) if ep_title else ""), legacy
+
+
+INFO_FIELDS = "%(.{id,title,series,season_number,episode_number,webpage_url})j"
+
+
+def list_titles(urls):
+    """print the file names list-download would create (no download)"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(url):
+        r = subprocess.run(["yt-dlp", "--no-playlist", "--no-warnings", "--print", INFO_FIELDS, url],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode or not r.stdout.strip():
+            err = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}"
+            return None, f"{url}: {err}"
+        info = json.loads(r.stdout.strip().splitlines()[-1])
+        stem, legacy = output_stem(info, url)
+        name = stem + ".mkv"
+        if Path(name).exists():
+            note = "exists"
+        elif any(Path(n + ".mkv").exists() for n in legacy):
+            note = "exists under older name, would be renamed"
+        else:
+            note = None
+        return name, note
+
+    failed = 0
+    with ThreadPoolExecutor(max_workers=4) as ex:      # yt-dlp extraction is the slow part
+        for url, (name, note) in zip(urls, ex.map(one, urls)):
+            if name is None:
+                failed += 1
+                print(f"FAILED: {note}", file=sys.stderr)
+                continue
+            print(name, flush=True)
+            if note:
+                print(f"   ({note})", file=sys.stderr)
+    return 1 if failed else 0
+
+
+# ---------------------------------------------------------------- download one
+def download_one(url, a):
+    """a: namespace with output, info_json, prefer_codec, keep, dry_run"""
+
+    if a.output and Path(a.output).exists():
+        print(f"skip: {a.output} already exists", file=sys.stderr)
+        return 0
+    dest_dir = Path(a.output).parent if a.output else Path(".")
+    tmp_root = dest_dir / ".tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="mediathek_mkv_", dir=tmp_root))
+    try:
+        info_path = work / "info.json"
+        if a.info_json:
+            shutil.copy(a.info_json, info_path)
+        else:
+            with open(info_path, "wb") as fh:
+                run(["yt-dlp", "-J", "--no-playlist", url], stdout=fh)
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+        if info.get("_type") == "playlist":
+            sys.exit("URL is a playlist/index page; pass a single video URL")
+        formats = info.get("formats") or [info]
+
+        video = pick_video(formats, a.prefer_codec, a.max_height)
+        tracks = pick_audio(formats, video)
+        orig = next((t["lang"] for t in tracks if t["cls"] == 0), None)
+        lang_order = [l for l in (orig, "deu") if l]
+        for t in tracks:
+            if t["lang"] not in lang_order:
+                lang_order.append(t["lang"])
+        subs = subtitle_plan(info, lang_order)
+
+        title = info.get("title") or info.get("id") or "video"
+        series, season, episode = episode_info(info, url)
+        if a.output:
+            out = Path(a.output)
+        else:
+            stem, legacy = output_stem(info, url, (series, season, episode))
+            out = dest_dir / (stem + ".mkv")
+            # older naming schemes: rename instead of downloading again
+            for old in (dest_dir / (n + ".mkv") for n in legacy):
+                if not out.exists() and old != out and old.exists() and not a.dry_run:
+                    os.rename(old, out)
+                    print(f"renamed: {old} -> {out}", file=sys.stderr)
+        if out.exists():
+            print(f"skip: {out} already exists", file=sys.stderr)
+            return 0
+
+        print(f"title : {title}", file=sys.stderr)
+        if season is not None and episode is not None:
+            print(f"series: {series or '-'}  S{season:02d}E{episode:02d}", file=sys.stderr)
+        print(f"video : {describe(video)}", file=sys.stderr)
+        for t in tracks:
+            print(f"audio : [{t['lang']}] {t['note'] or '-'}  <- {t['fmt'].get('format_id')}", file=sys.stderr)
+        for s in subs:
+            src = "TTML" if s["ttml"] else ("VTT" if s["vtt"] else "SRT" if s["srt"] else "ASS")
+            print(f"subs  : [{s['lang']}] {s['key']}{' SDH' if s['sdh'] else ''}{' forced' if s['forced'] else ''}"
+                  f"  ASS from {src}, SRT", file=sys.stderr)
+        print(f"output: {out}", file=sys.stderr)
+        if a.dry_run:
+            return 0
+
+        # ---- download media through yt-dlp (re-using the extracted info)
+        cache = {}
+
+        def download(f, tag):
+            fid = f["format_id"]
+            if fid in cache:
+                return cache[fid]
+            run(["yt-dlp", "--load-info-json", str(info_path), "-f", fid, "-N", "8",
+                 "--no-write-subs", "--no-mtime", "-o", str(work / f"{tag}.%(ext)s")])
+            hits = [p for p in work.glob(f"{tag}.*") if not p.name.endswith((".part", ".ytdl"))]
+            if len(hits) != 1:
+                sys.exit(f"could not locate download for {fid}: {hits}")
+            cache[fid] = hits[0]
+            return hits[0]
+
+        vpath = download(video, "video")
+        apaths = [download(t["fmt"], f"audio{i}") for i, t in enumerate(tracks)]
+
+        # ---- subtitles (via yt-dlp: handles HLS subtitle playlists, headers, ...)
+        def get_sub(key, ext, tag):
+            run(["yt-dlp", "--load-info-json", str(info_path), "--skip-download",
+                 "--write-subs", "--sub-langs", "^" + re.escape(key) + "$",
+                 "--sub-format", ext, "-o", str(work / f"{tag}.%(ext)s")])
+            hits = [p for p in work.glob(f"{tag}.*.{ext}")]
+            if not hits or hits[0].stat().st_size == 0:
+                raise RuntimeError(f"subtitle {key}.{ext} not downloaded")
+            if hits[0].read_bytes()[:7] == b"#EXTM3U":
+                raise RuntimeError(f"subtitle {key}.{ext} is an unresolved m3u8 playlist")
+            return hits[0]
+
+        def valid(p):
+            return p is not None and p.exists() and p.stat().st_size > 0
+
+        lang_count = {}
+        for s in subs:
+            lang_count[s["lang"]] = lang_count.get(s["lang"], 0) + 1
+        sub_files = []  # (path, lang, title, sdh, forced)
+        for i, s in enumerate(subs):
+            name = LANG_NAME.get(s["lang"], s["lang"])
+            label = name + (" SDH" if s["sdh"] else "") + (" forced" if s["forced"] else "")
+            if lang_count[s["lang"]] > 1 and not (s["sdh"] or s["forced"]):
+                label += f" [{s['names'] or s['key']}]"
+            tag = f"sub{i}"
+            ass = srt = None
+            events, fontsize = [], 54
+            # sources in order of preference: TTML (colours), VTT, SRT  -> own parser
+            for kind in ("ttml", "vtt", "srt"):
+                if events or not s[kind]:
+                    continue
+                try:
+                    f = get_sub(s["key"], s[kind]["ext"], tag)
+                    if kind == "ttml":
+                        events, fontsize = ttml_to_events(f.read_bytes())
+                    else:
+                        events = vtt_to_events(f.read_text(encoding="utf-8", errors="replace"))
+                    if not events:
+                        print(f"warning: subtitle {s['key']}.{s[kind]['ext']}: no cues found", file=sys.stderr)
+                except Exception as e:
+                    print(f"warning: subtitle {s['key']}.{s[kind]['ext']}: {e}", file=sys.stderr)
+            if events:
+                ass = work / f"{tag}.ass"
+                ass.write_text(write_ass(events, f"{title} ({name})", fontsize), encoding="utf-8")
+                srt = work / f"{tag}.srt"
+                srt.write_text(write_srt(events), encoding="utf-8")
+                print(f"subs  : {s['key']}: {len(events)} cues", file=sys.stderr)
+            elif s["ass"]:          # only a native ASS is offered
+                try:
+                    ass = get_sub(s["key"], "ass", tag)
+                    srt = ffmpeg_convert(ass, work / f"{tag}.srt")
+                except Exception as e:
+                    print(f"warning: subtitle {s['key']}.ass: {e}", file=sys.stderr)
+            for p, kind in ((ass, "ASS"), (srt, "SRT")):
+                if valid(p):
+                    sub_files.append((p, s["lang"], f"{label} ({kind})", s["sdh"], s["forced"]))
+                elif p is not None:
+                    print(f"warning: subtitle {s['key']} {kind} is empty, skipped", file=sys.stderr)
+            if ass is None and srt is None:
+                print(f"warning: subtitle {s['key']} skipped", file=sys.stderr)
+
+        # ---- mux
+        inputs, maps, meta = [], [], []
+        def add_input(p):
+            if p in inputs:
+                return inputs.index(p)
+            inputs.append(p)
+            return len(inputs) - 1
+
+        maps += ["-map", f"{add_input(vpath)}:v:0"]
+        for i, (t, p) in enumerate(zip(tracks, apaths)):
+            maps += ["-map", f"{add_input(p)}:a:0"]
+            disp = "default" if i == 0 else "0"
+            if t["cls"] == 2:
+                disp = "visual_impaired" if i else "default+visual_impaired"
+            meta += [f"-metadata:s:a:{i}", f"language={t['lang']}",
+                     f"-metadata:s:a:{i}", f"title={t['note'] or LANG_NAME.get(t['lang'], t['lang'])}",
+                     f"-disposition:a:{i}", disp]
+        # default subtitle: forced subs in the default audio language, else German
+        # forced subs (ASS version only: players take the first default track)
+        def_lang = tracks[0]["lang"] if tracks else None
+        forced_ass = [p for p, lang, _, _, forced in sub_files if forced and p.suffix == ".ass"]
+        def_sub = next((p for p, lang, _, _, forced in sub_files
+                        if p in forced_ass and lang == def_lang), None) \
+            or next((p for p, lang, _, _, forced in sub_files
+                     if p in forced_ass and lang == "deu"), None)
+        for i, (p, lang, stitle, sdh, forced) in enumerate(sub_files):
+            maps += ["-map", f"{add_input(p)}:s:0"]
+            is_def = p == def_sub
+            disp = "+".join(x for x, on in (("default", is_def), ("hearing_impaired", sdh),
+                                            ("forced", forced)) if on) or "0"
+            meta += [f"-metadata:s:s:{i}", f"language={lang}",
+                     f"-metadata:s:s:{i}", f"title={stitle}",
+                     f"-disposition:s:{i}", disp]
+
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y"]
+        for p in inputs:
+            cmd += ["-i", str(p)]
+        tmp_out = work / out.name
+        cmd += maps + ["-c", "copy", "-metadata", f"title={title}"] + meta + [str(tmp_out)]
+        run(cmd)
+        os.replace(tmp_out, out)   # same filesystem: .tmp lives in the output directory
+        print(f"done: {out}", file=sys.stderr)
+        return 0
+    finally:
+        if a.keep:
+            print(f"work dir kept: {work}", file=sys.stderr)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+        try:
+            tmp_root.rmdir()        # only succeeds if .tmp is empty
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- main
+def download_many(urls, a):
+    ok = 0
+    failed = []
+    for n, url in enumerate(urls, 1):
+        print(f"=== [{n}] {url}", file=sys.stderr)
+        try:
+            download_one(url, a)
+            ok += 1
+        except KeyboardInterrupt:
+            raise
+        except (Exception, SystemExit) as e:
+            print(f"FAILED: {url}: {e}", file=sys.stderr)
+            failed.append(url)
+    print(f"=== {ok} ok, {len(failed)} failed", file=sys.stderr)
+    for u in failed:
+        print(f"failed: {u}", file=sys.stderr)
+    return 1 if failed else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-validate,download}")
+
+    def dl_opts(p):
+        p.add_argument("--prefer-codec", default="avc1", help="tie-break video codec prefix (default avc1)")
+        p.add_argument("--max-height", type=int, help="limit video resolution, e.g. 1080")
+        p.add_argument("--keep", action="store_true", help="keep the temporary work directory")
+        p.add_argument("--dry-run", action="store_true", help="only print what would be done")
+
+    def list_opts(p):
+        p.add_argument("index_url")
+        p.add_argument("--trailers", action="store_true", help="include trailers")
+        p.add_argument("--extras", action="store_true",
+                       help="ZDF series: also keep videos without episode number")
+        p.add_argument("--variants", action="store_true",
+                       help="ARD: also list audio description / sign language versions")
+    p = sub.add_parser("list", help="print play URLs found on a ZDF index page")
+    list_opts(p)
+    p = sub.add_parser("list-download", help="download all videos of a ZDF index page")
+    list_opts(p)
+    dl_opts(p)
+    p = sub.add_parser("list-title", help="print the file names list-download would create")
+    list_opts(p)
+    dl_opts(p)
+    p = sub.add_parser("list-validate", help="check 'list' against stored expected results")
+    p.add_argument("--print-current", action="store_true",
+                   help="also print current results in VALIDATE format")
+    p = sub.add_parser("download", help="download URL, or URLs read from stdin")
+    p.add_argument("url", nargs="?")
+    p.add_argument("-o", "--output", help="output .mkv (default: <title>.mkv)")
+    p.add_argument("--info-json", help="use an existing 'yt-dlp -J' output instead of URL")
+    dl_opts(p)
+
+    if len(sys.argv) < 2:
+        ap.print_help()
+        return 2
+    a = ap.parse_args()
+    a.output = getattr(a, "output", None)
+    a.info_json = getattr(a, "info_json", None)
+
+    if a.cmd == "list":
+        for u in index_play_urls(a.index_url, a.trailers, a.extras, a.variants):
+            print(u, flush=True)
+        return 0
+    if a.cmd == "list-validate":
+        return list_validate(a.print_current)
+    if a.cmd == "list-title":
+        return list_titles(index_play_urls(a.index_url, a.trailers, a.extras, a.variants))
+    if a.cmd == "list-download":
+        return download_many(index_play_urls(a.index_url, a.trailers, a.extras, a.variants), a)
+    if a.cmd == "download":
+        if a.url or a.info_json:
+            return download_one(a.url, a)
+        if a.output:
+            ap.error("-o needs a single URL")
+        urls = [l.strip() for l in sys.stdin if l.strip() and not l.lstrip().startswith("#")]
+        return download_many(urls, a)
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+# ============================================================================
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 6)
+# ----------------------------------------------------------------------------
+# MAINTENANCE RULE: whenever a new version of this script is generated,
+#   1. increase VERSION and add an entry to the CHANGELOG at the top,
+#   2. update this prompt list so that it, given alone to an assistant,
+#      reproduces the new version (merge new requirements into the prompts,
+#      do not just append a history of fixes).
+#
+# Prompt 1:
+#   Write a Python 3 program "mediathek_mkv.py" using only the standard
+#   library plus the command line tools yt-dlp and ffmpeg (no other packages).
+#   First CLI argument is a command; no argument prints the usage:
+#     list INDEX_URL            print play URLs found on a ZDF index page
+#     list-title INDEX_URL      print the file names list-download would
+#                               create, using only yt-dlp metadata
+#                               (--print with title/series/season/episode,
+#                               4 in parallel); note on stderr if a file
+#                               exists or would be renamed
+#     list-download INDEX_URL   download all of them (accepts the same
+#                               download options as download, except -o and
+#                               --info-json)
+#     list-validate             run "list" on stored test pages, compare
+#     download [URL]            download URL, without URL read URLs line by
+#                               line from stdin (skip blank and # lines)
+#   Multi-downloads continue after failures, print a summary, exit 1 if any
+#   failed.
+#
+# Prompt 2 (list):
+#   ZDF index pages, e.g. https://www.zdf.de/james-bond-filme-collection-100
+#   (movies) and https://www.zdf.de/serien/ludwig-moerderische-raetsel-100,
+#   https://www.zdf.de/serien/doppelhaushaelfte-102 (series). Take direct
+#   /video/<section>/<parent>/<slug> and /play/... links from the raw HTML
+#   (also inside escaped Next.js JSON) and output them as
+#   https://www.zdf.de/play/...; skip slugs starting with "trailer" unless
+#   --trailers. For /filme/<slug>-movie-NNN links without a direct link,
+#   fetch the movie page and build the play URL from heroVideo.canonical
+#   (fallback: tracking target_url). Series pages (/serien/): read the season
+#   numbers from "vodSeasons" ("number":N,"title":..,"countEpisodes") and
+#   fetch <page>?staffel=N for every season; check every video page for its
+#   "episodeInfo" (seasonNumber/episodeNumber, located after
+#   "canonical":"<slug>"), keep only numbered episodes (others need
+#   --extras), sort by season/episode. Fetch pages in parallel (8 threads).
+#   ARD Mediathek series pages, e.g. https://www.ardmediathek.de/serie/
+#   babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1:
+#   combine "yt-dlp --flat-playlist -J URL" with the
+#   /video/<show>/<slug>/<channel>/<id> links of the page and of all its
+#   season pages (/serie/<show>/staffel-N/<id>/N, same show only), since
+#   yt-dlp misses specials. Deduplicate by the video id (last path
+#   component). Episode numbers from the slug (-sNN-eNN, else from the
+#   yt-dlp entry), sort by them, then specials (no number). Slugs ending in
+#   -audiodeskription, -mit-gebaerdensprache etc. are separate versions on
+#   ARD: only with --variants; trailers only with --trailers. Print a summary
+#   of what was found and skipped to stderr.
+#
+# Prompt 3 (list-validate):
+#   Store a table VALIDATE {index_url: [expected play URLs]} in the script
+#   (the 25 James Bond movies, 6 Ludwig episodes, 43 Doppelhaushaelfte
+#   episodes, Babylon Berlin: 49 episodes + 3 specials), run list on each,
+#   compare as sets of video ids (last URL path component; report missing,
+#   extra, duplicates), --print-current prints the current results as a new
+#   table.
+#
+# Prompt 4 (download: formats):
+#   Run "yt-dlp -J" (or use --info-json FILE), analyse the formats and
+#   download each chosen format separately with
+#   "yt-dlp --load-info-json info.json -f ID". Video: highest resolution,
+#   even if only available with muxed audio (ZDF 4K is a progressive HEVC
+#   mp4) -- then only its video stream is used; ties: fps, video-only,
+#   --prefer-codec (default avc1), language_preference, bitrate;
+#   --max-height N limits the resolution. Audio: every distinct track
+#   (key: language + track name; the name is the HLS rendition name in the
+#   format_id, e.g. hls-audio0-TV_Ton-11, VOA-STA-audio_0-Deutsch__
+#   Audiodeskription_, because ARTE puts the same format_note on all tracks),
+#   one copy each, preferring the copy from the same HLS master as the video.
+#   Classify: audio description (Audiodeskription|audio desc|AD), original
+#   (Original|OV|OmU), German, other. Order: original language, German,
+#   other languages alphabetically; within one language the plain track
+#   before AD. If no audio-only formats exist use the muxed audio.
+#
+# Prompt 5 (download: subtitles):
+#   Per subtitle language (order like audio: original language first, then
+#   German, then others; plain before SDH/forced) create an ASS and an SRT
+#   track. Download subtitles through yt-dlp (--skip-download --write-subs
+#   --sub-langs ^key$ --sub-format ext) because ARTE serves them as HLS
+#   playlists. Parse them yourself (ffmpeg cannot read VTT with STYLE
+#   blocks): EBU-TT-D/TTML (ZDF: styles textYellow etc., regions top/bottom,
+#   textAlign, cellResolution/fontSize, several colours per cue, <br/>) and
+#   WebVTT (STYLE ::cue(.class){color:..}, <c.class.bg_black>, <i>,
+#   entities, align:/line: settings, X-TIMESTAMP-MAP header, repeated cues
+#   from merged segments) and SRT. Preference TTML > VTT > SRT. Write ASS
+#   1920x1080, Verdana, size from cellResolution, BorderStyle 3 with
+#   semi-transparent black box (like ZDF), per-span \c colours, \i,
+#   \an for position; write SRT as plain text (only <i>). Skip subtitles
+#   without cues with a warning. Detect SDH (hoh|sdh|cc|sme|acc,
+#   Hoergeschaedigte) and forced (forced|erzwungen); track titles like
+#   "Deutsch SDH (ASS)", add the subtitle key when a language has several
+#   plain tracks.
+#
+# Prompt 6 (download: muxing and files):
+#   Mux with "ffmpeg -c copy" into MKV: video, audio tracks, subtitle tracks
+#   in the above order, language tags, titles; first audio track default,
+#   AD visual_impaired, SDH hearing_impaired, forced forced. Default subtitle:
+#   the forced ASS in the language of the default audio track, else the
+#   German forced ASS. Work in a temp dir under ./.tmp/ (next to the output),
+#   move the MKV into place only after a successful mux, remove .tmp when
+#   empty, --keep keeps it, --dry-run only prints the plan. Echo every
+#   external command with a leading "+". Output name: title with " - " ->
+#   "." and spaces -> "_" (":" counts as " - ", other unsafe characters ->
+#   "_"; " | ", " · ", " • ", " – ", " — " count as " - "); series
+#   episodes as Series.SxxEyy.Episode_Title.mkv using
+#   season_number/episode_number from yt-dlp or, for ZDF /serien/ URLs, the
+#   episodeInfo of the episode page, for ARD the -sNN-eNN in the URL slug
+#   (series name from yt-dlp or the URL: ZDF /serien/<name>-NNN/, ARD
+#   /video/<show>/). Remove from the episode title what the name already
+#   says (series name, "Folge N", "Staffel N", "Episode N", "Season N",
+#   "S01E02", "(3/8)" and the separators around them); if nothing is left,
+#   name the file just Series.SxxEyy.mkv. Before downloading skip if the
+#   result exists; if it exists under an older name (plain title, the
+#   underscore name without SxxEyy, or SxxEyy with the uncleaned title)
+#   rename it and skip.
+#   -o OUT.mkv sets the name explicitly (single download only).
+#
+# Prompt 7:
+#   Add a changelog comment at the top (numeric versions) and this prompt
+#   list at the end, and keep both updated with every new version.
+# ============================================================================
