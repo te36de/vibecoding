@@ -2,6 +2,17 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 13
+#   - Kodi series metadata from the series page: tvshow.nfo now gets the
+#     series synopsis (<plot>), fanart.* the series image and poster.* the
+#     series poster where the site has one (ZDF: asset layouts, 16:9 up to
+#     1920x1080, poster 1152x1296; ARD: og:description and the image service
+#     at 1920 px; ARTE: player API description and og:image). Falls back to
+#     episode images. list-download-metadata uses the index URL;
+#     download-metadata finds the series page from the episode URL or takes
+#     --series-url. A tvshow.nfo of version 12 (without plot) is upgraded,
+#     including its images; --force rewrites series files too.
+#
 # Version 12
 #   - New commands download-metadata [URL] (or URLs from stdin) and
 #     list-download-metadata INDEX_URL: write Kodi metadata next to where the
@@ -155,7 +166,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 12
+VERSION = 13
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1431,11 +1442,15 @@ def write_metadata(url, a, dest_dir=Path(".")):
     series, season, episode = episode_info(info, url)
     stem, _ = output_stem(info, url, (series, season, episode))
     nfo = dest_dir / (stem + ".nfo")
-    if nfo.exists() and not a.force:
-        print(f"skip: {nfo} already exists (--force overwrites)", file=sys.stderr)
-        return 0
     title = info.get("title") or stem
     studio = info.get("channel") or STUDIO.get((info.get("extractor_key") or "").lower())
+    land, port = pick_images(info)
+    is_episode = season is not None and episode is not None
+    result = {"series": series, "studio": studio, "land": land, "port": port,
+              "is_episode": is_episode, "url": info.get("webpage_url") or url}
+    if nfo.exists() and not a.force:
+        print(f"skip: {nfo} already exists (--force overwrites)", file=sys.stderr)
+        return result
     day = None
     if info.get("timestamp"):
         import datetime
@@ -1445,13 +1460,11 @@ def write_metadata(url, a, dest_dir=Path(".")):
         day = f"{d[0:4]}-{d[4:6]}-{d[6:8]}"
     runtime = round(info["duration"] / 60) if info.get("duration") else None
     mpaa = f"FSK {info['age_limit']}" if info.get("age_limit") is not None else None
-    land, port = pick_images(info)
     if a.dry_run:
-        kind = f"episode S{season:02d}E{episode:02d}" if season is not None else "movie"
+        kind = f"episode S{season:02d}E{episode:02d}" if is_episode else "movie"
         print(f"{nfo}  ({kind}; images: {'16:9' if land else '-'}, {'portrait' if port else '-'})")
-        return 0
+        return result
 
-    is_episode = season is not None and episode is not None
     root = ET.Element("episodedetails" if is_episode else "movie")
     sub_el(root, "title", (episode_title(title, series) or title) if is_episode else title)
     if is_episode:
@@ -1470,17 +1483,6 @@ def write_metadata(url, a, dest_dir=Path(".")):
         if is_episode:
             if land or port:
                 made.append(save_image(land or port, dest_dir / (stem + "-thumb")).name)
-            # series level: only if missing, so own files are never replaced
-            if series and not (dest_dir / "tvshow.nfo").exists():
-                t = ET.Element("tvshow")
-                sub_el(t, "title", series)
-                sub_el(t, "studio", studio)
-                write_xml(dest_dir / "tvshow.nfo", t)
-                made.append("tvshow.nfo")
-            if land and not list(dest_dir.glob("fanart.*")):
-                made.append(save_image(land, dest_dir / "fanart").name)
-            if port and not list(dest_dir.glob("poster.*")):
-                made.append(save_image(port, dest_dir / "poster").name)
         else:
             if port:
                 made.append(save_image(port, dest_dir / (stem + "-poster")).name)
@@ -1489,15 +1491,150 @@ def write_metadata(url, a, dest_dir=Path(".")):
     except Exception as e:
         print(f"warning: image download failed for {url}: {e}", file=sys.stderr)
     print("wrote: " + ", ".join(made))
-    return 0
+    return result
 
 
-def metadata_many(urls, a):
+def meta_tag(html, name):
+    import html as htmlmod
+    m = re.search(r'<meta[^>]+(?:property|name)="%s"[^>]*content="([^"]*)"' % re.escape(name), html) or \
+        re.search(r'<meta[^>]+content="([^"]*)"[^>]*(?:property|name)="%s"' % re.escape(name), html)
+    return htmlmod.unescape(m.group(1)).strip() if m else None
+
+
+def series_url_for(url):
+    """series/collection page for an episode URL (ZDF, ARD, ARTE), or None"""
+    m = re.search(r"zdf\.de/(?:play|video)/serien/([a-z0-9-]+)/", url)
+    if m:
+        return f"{ZDF}/serien/{m.group(1)}"
+    if "ardmediathek.de/" in url:
+        vm = ARD_VIDEO_RE.search(url)
+        html = http_get(url)
+        for sm in ARD_SEASON_RE.finditer(html):
+            if not vm or sm.group(1) == vm.group(1):
+                return ARD + sm.group(0)
+        return None
+    pm = ARTE_PID_RE.search(url)
+    lm = re.search(r"arte\.tv/(\w\w)/", url)
+    if pm and lm:
+        html = http_get(url)
+        for rc in dict.fromkeys(re.findall(r"RC-\d{6}", html)):
+            try:
+                if any(p == pm.group(1) for p, _, _ in arte_playlist(lm.group(1), rc)[1]):
+                    return f"https://www.arte.tv/{lm.group(1)}/videos/{rc}/"
+            except Exception:
+                pass
+    return None
+
+
+def series_info(url):
+    """{"title", "plot", "fanart", "poster"} of a ZDF/ARD/ARTE series page"""
+    from urllib.parse import urlsplit, parse_qs, urlencode, urlunsplit
+    html = http_get(url)
+    plots = [p for p in (meta_tag(html, "description"), meta_tag(html, "og:description")) if p]
+    info = {"title": meta_tag(html, "og:title"), "plot": max(plots, key=len) if plots else None,
+            "fanart": meta_tag(html, "og:image"), "poster": None}
+    og = info["fanart"] or ""
+    if "zdf.de/" in url:
+        m = re.search(r"/assets/([a-z0-9-]+)~\d+x\d+", og)
+        if m:
+            name = m.group(1)
+            sizes = {(int(w), int(h)) for w, h in re.findall(re.escape(name) + r"~(\d+)x(\d+)", html)}
+            wide = [s for s in sizes if 1.6 <= s[0] / s[1] <= 1.9]
+            if wide:
+                w, h = max(wide)
+                info["fanart"] = f"{ZDF}/assets/{name}~{w}x{h}"
+            for w, h in [(1152, 1296)] + sorted((s for s in sizes if s[0] / s[1] < 1.2), reverse=True):
+                try:
+                    u = f"{ZDF}/assets/{name}~{w}x{h}"
+                    req = urllib.request.Request(u, method="HEAD", headers={"User-Agent": UA})
+                    urllib.request.urlopen(req, timeout=30).close()
+                    info["poster"] = u
+                    break
+                except Exception:
+                    continue
+    elif "ardmediathek.de/" in url and og:
+        inner = parse_qs(urlsplit(og).query).get("url")       # /img?imwidth=..&url=<image service>
+        if inner:
+            u = urlsplit(inner[0])
+            q = parse_qs(u.query)
+            q["w"] = ["1920"]
+            info["fanart"] = urlunsplit(u._replace(query=urlencode(q, doseq=True)))
+    elif ARTE_RC_RE.search(url):
+        lang, rc = ARTE_RC_RE.search(url).groups()
+        try:
+            a = json.loads(http_get(ARTE_PLAYLIST.format(lang=lang, rc=rc)))["data"]["attributes"]["metadata"]
+            info["title"] = a.get("title") or info["title"]
+            info["plot"] = (a.get("description") or "").strip() or info["plot"]
+        except Exception:
+            pass
+    if info["title"]:
+        info["title"] = re.split(r"\s+-\s+(?:Staffel\s+\d+|.*jetzt streamen)", info["title"])[0].strip()
+    return info
+
+
+def write_series(r, a, series_url, dest_dir=Path(".")):
+    """tvshow.nfo, fanart.*, poster.* in the folder: written if missing, with
+    --force, or when tvshow.nfo is an older one of ours without <plot>"""
+    tv = dest_dir / "tvshow.nfo"
+    outdated = False
+    if tv.exists():
+        try:
+            root = ET.parse(tv).getroot()
+            outdated = root.find("plot") is None and root.find("studio") is not None
+        except ET.ParseError:
+            pass
+    renew = a.force or outdated
+    si = {}
+    if series_url:
+        try:
+            si = series_info(series_url)
+        except Exception as e:
+            print(f"warning: no series info from {series_url}: {e}", file=sys.stderr)
+    title = r["series"] or si.get("title")
+    fanart = si.get("fanart") or r["land"]
+    poster = si.get("poster") or r["port"]
+    if a.dry_run:
+        print(f"{tv}  (series {title!r}; plot: {'yes' if si.get('plot') else '-'}; "
+              f"fanart: {'series' if si.get('fanart') else 'episode' if fanart else '-'}; "
+              f"poster: {'series' if si.get('poster') else 'episode' if poster else '-'})")
+        return
+    made = []
+    if not tv.exists() or renew:
+        t = ET.Element("tvshow")
+        sub_el(t, "title", title)
+        sub_el(t, "plot", si.get("plot"))
+        sub_el(t, "studio", r["studio"])
+        write_xml(tv, t)
+        made.append(tv.name)
+    try:
+        for url, base in ((fanart, "fanart"), (poster, "poster")):
+            old = list(dest_dir.glob(base + ".*"))
+            if url and (not old or renew):
+                for o in old:
+                    o.unlink()
+                made.append(save_image(url, dest_dir / base).name)
+    except Exception as e:
+        print(f"warning: series image download failed: {e}", file=sys.stderr)
+    if made:
+        print("wrote: " + ", ".join(made))
+
+
+def metadata_many(urls, a, series_url=None):
     failed = []
+    series_done = False
     for n, url in enumerate(urls, 1):
         print(f"=== [{n}] {url}", file=sys.stderr)
         try:
-            write_metadata(url, a)
+            r = write_metadata(url, a)
+            if r and r["is_episode"] and not series_done:
+                series_done = True
+                su = getattr(a, "series_url", None) or series_url
+                if not su:
+                    try:
+                        su = series_url_for(r["url"])
+                    except Exception as e:
+                        print(f"warning: series page not found: {e}", file=sys.stderr)
+                write_series(r, a, su)
         except KeyboardInterrupt:
             raise
         except (Exception, SystemExit) as e:
@@ -1812,7 +1949,8 @@ def main():
     p = sub.add_parser("selfupdate", help="update this script from GitHub (asks first)")
     p.add_argument("--yes", action="store_true", help="update without asking")
     def meta_opts(p):
-        p.add_argument("--force", action="store_true", help="overwrite existing .nfo files")
+        p.add_argument("--force", action="store_true",
+                       help="overwrite existing .nfo files and series images")
         p.add_argument("--dry-run", action="store_true", help="only print what would be written")
     p = sub.add_parser("list-download-metadata",
                        help="write Kodi .nfo and image files for all videos of an index page")
@@ -1821,6 +1959,8 @@ def main():
     p = sub.add_parser("download-metadata",
                        help="write Kodi .nfo and image files for URL, or URLs from stdin")
     p.add_argument("url", nargs="?")
+    p.add_argument("--series-url", help="series page for tvshow.nfo/poster/fanart "
+                                        "(default: found from the episode URL)")
     meta_opts(p)
     p = sub.add_parser("download", help="download URL, or URLs read from stdin")
     p.add_argument("url", nargs="?")
@@ -1854,7 +1994,8 @@ def main():
     if a.cmd == "list-download":
         return download_many(index_play_urls(a.index_url, a.trailers, a.extras, a.variants), a)
     if a.cmd == "list-download-metadata":
-        return metadata_many(index_play_urls(a.index_url, a.trailers, a.extras, a.variants), a)
+        return metadata_many(index_play_urls(a.index_url, a.trailers, a.extras, a.variants), a,
+                             series_url=a.index_url)
     if a.cmd == "download-metadata":
         if a.url:
             return metadata_many([a.url], a)
@@ -1875,7 +2016,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 12)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 13)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1922,6 +2063,25 @@ if __name__ == "__main__":
 #                               (width/height or ZDF ?layout=WxH), keep JPEG
 #                               and PNG, convert others with ffmpeg to JPEG.
 #                               Skip existing .nfo unless --force; --dry-run.
+#                               Series level (once per run, after the first
+#                               episode): tvshow.nfo (title, plot, studio),
+#                               fanart.*, poster.* from the series page: the
+#                               index URL, --series-url, or found from the
+#                               episode (ZDF /play/serien/<s>/ -> /serien/<s>;
+#                               ARD: first /serie/<show>/staffel-N/... link
+#                               on the episode page; ARTE: the RC on the
+#                               episode page whose playlist contains it).
+#                               Plot: longer of meta description and
+#                               og:description (ARTE: player API
+#                               description); title: og:title without
+#                               " - Staffel N"/"... jetzt streamen". Images:
+#                               ZDF og:image asset name, largest 16:9 layout
+#                               found in the page, poster ~1152x1296 if it
+#                               exists (HEAD) else largest portrait layout;
+#                               ARD og:image /img?url=<image service> with
+#                               w=1920; ARTE og:image. Fall back to episode
+#                               images. Write if missing, with --force, or
+#                               when tvshow.nfo is ours without <plot>.
 #     selfupdate [--yes]        fetch https://raw.githubusercontent.com/te36de/
 #                               vibecoding/main/mediathek/mediathek_mkv.py,
 #                               compare its VERSION with the running one,
