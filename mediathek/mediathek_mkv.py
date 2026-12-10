@@ -2,6 +2,17 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 12
+#   - New commands download-metadata [URL] (or URLs from stdin) and
+#     list-download-metadata INDEX_URL: write Kodi metadata next to where the
+#     MKV is or will be, without downloading video. Episodes:
+#     <name>.nfo (<episodedetails>: title, showtitle, season, episode, plot,
+#     runtime, mpaa, aired, studio, uniqueid) + <name>-thumb.jpg, and in the
+#     folder tvshow.nfo, fanart.jpg, poster.jpg if missing. Movies:
+#     <name>.nfo (<movie>) + <name>-poster / <name>-fanart. Images: largest
+#     16:9 and largest portrait-like thumbnail; non JPEG/PNG converted to JPEG
+#     with ffmpeg. Existing .nfo files are skipped unless --force; --dry-run.
+#
 # Version 11
 #   - Video choice: at equal resolution HEVC (vcodec hev1.*, hvc1.*, ...) is
 #     preferred over H.264 (avc1.*), then AV1, VP9; the codec now ranks
@@ -127,6 +138,10 @@ Usage:
   mediathek_mkv.py list-validate [--print-current]
                                                   run "list" on the built-in test pages
                                                   and compare with stored results
+  mediathek_mkv.py list-download-metadata INDEX_URL [--force] [--dry-run]
+  mediathek_mkv.py download-metadata [URL] [--force] [--dry-run]
+                                                  write Kodi .nfo + image files next to
+                                                  where the MKV is/will be (no video)
   mediathek_mkv.py selfupdate [--yes]             compare with the version on GitHub,
                                                   offer to replace this file if newer
   mediathek_mkv.py download [URL] [opts]          download one URL; without URL read
@@ -140,7 +155,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 11
+VERSION = 12
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1333,6 +1348,166 @@ def list_titles(urls):
     return 1 if failed else 0
 
 
+# ---------------------------------------------------------------- Kodi metadata
+META_FIELDS = ("%(.{id,title,description,series,season_number,episode_number,timestamp,"
+               "upload_date,release_date,duration,thumbnails,thumbnail,webpage_url,"
+               "channel,extractor_key,age_limit,display_id})j")
+STUDIO = {"zdf": "ZDF", "ardbetamediathek": "ARD", "ardmediathek": "ARD", "ard": "ARD",
+          "artetv": "ARTE", "arte": "ARTE"}
+
+
+def ytdlp_meta(url):
+    r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
+                        "--print", META_FIELDS, url], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=300)
+    if r.returncode or not r.stdout.strip():
+        raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}")
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def http_get_bytes(url):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read()
+
+
+def pick_images(info):
+    """(16:9 landscape URL, portrait-ish URL) - the largest of each shape"""
+    land, port = None, None
+    for t in info.get("thumbnails") or []:
+        w, h = num(t.get("width")), num(t.get("height"))
+        m = re.search(r"layout=(\d+)x(\d+)", t.get("url") or "")
+        if not (w and h) and m:
+            w, h = int(m.group(1)), int(m.group(2))
+        if not (w and h):
+            continue
+        if 1.6 <= w / h <= 1.9 and (land is None or w * h > land[0]):
+            land = (w * h, t["url"])
+        elif w / h < 1.2 and (port is None or w * h > port[0]):
+            port = (w * h, t["url"])
+    land = land[1] if land else info.get("thumbnail")
+    return land, (port[1] if port else None)
+
+
+def save_image(url, base):
+    """download url to base + .jpg/.png (webp etc. converted to jpg by ffmpeg)"""
+    data = http_get_bytes(url)
+    if data[:3] == b"\xff\xd8\xff":
+        path = Path(str(base) + ".jpg")
+        path.write_bytes(data)
+    elif data[:8] == b"\x89PNG\r\n\x1a\n":
+        path = Path(str(base) + ".png")
+        path.write_bytes(data)
+    else:
+        tmp = Path(str(base) + ".download")
+        tmp.write_bytes(data)
+        path = Path(str(base) + ".jpg")
+        try:
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(tmp),
+                            str(path)], check=True)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return path
+
+
+def write_xml(path, root):
+    ET.indent(root)
+    ET.ElementTree(root).write(path, encoding="UTF-8", xml_declaration=True)
+
+
+def sub_el(parent, tag, text, **attrs):
+    if text not in (None, ""):
+        e = ET.SubElement(parent, tag, attrs)
+        e.text = str(text)
+        return e
+
+
+def write_metadata(url, a, dest_dir=Path(".")):
+    """write Kodi .nfo + images for one video next to where download puts the MKV:
+    episodes: <name>.nfo (episodedetails) + <name>-thumb.jpg, and in the folder
+    tvshow.nfo / poster / fanart if missing; movies: <name>.nfo (movie) +
+    <name>-poster / <name>-fanart"""
+    info = ytdlp_meta(url)
+    series, season, episode = episode_info(info, url)
+    stem, _ = output_stem(info, url, (series, season, episode))
+    nfo = dest_dir / (stem + ".nfo")
+    if nfo.exists() and not a.force:
+        print(f"skip: {nfo} already exists (--force overwrites)", file=sys.stderr)
+        return 0
+    title = info.get("title") or stem
+    studio = info.get("channel") or STUDIO.get((info.get("extractor_key") or "").lower())
+    day = None
+    if info.get("timestamp"):
+        import datetime
+        day = datetime.datetime.fromtimestamp(info["timestamp"]).strftime("%Y-%m-%d")
+    elif info.get("release_date") or info.get("upload_date"):
+        d = info.get("release_date") or info.get("upload_date")
+        day = f"{d[0:4]}-{d[4:6]}-{d[6:8]}"
+    runtime = round(info["duration"] / 60) if info.get("duration") else None
+    mpaa = f"FSK {info['age_limit']}" if info.get("age_limit") is not None else None
+    land, port = pick_images(info)
+    if a.dry_run:
+        kind = f"episode S{season:02d}E{episode:02d}" if season is not None else "movie"
+        print(f"{nfo}  ({kind}; images: {'16:9' if land else '-'}, {'portrait' if port else '-'})")
+        return 0
+
+    is_episode = season is not None and episode is not None
+    root = ET.Element("episodedetails" if is_episode else "movie")
+    sub_el(root, "title", (episode_title(title, series) or title) if is_episode else title)
+    if is_episode:
+        sub_el(root, "showtitle", series)
+        sub_el(root, "season", season)
+        sub_el(root, "episode", episode)
+    sub_el(root, "plot", info.get("description"))
+    sub_el(root, "runtime", runtime)
+    sub_el(root, "mpaa", mpaa)
+    sub_el(root, "aired" if is_episode else "premiered", day)
+    sub_el(root, "studio", studio)
+    sub_el(root, "uniqueid", info.get("id"), type=(studio or "mediathek").lower(), default="true")
+    write_xml(nfo, root)
+    made = [nfo.name]
+    try:
+        if is_episode:
+            if land or port:
+                made.append(save_image(land or port, dest_dir / (stem + "-thumb")).name)
+            # series level: only if missing, so own files are never replaced
+            if series and not (dest_dir / "tvshow.nfo").exists():
+                t = ET.Element("tvshow")
+                sub_el(t, "title", series)
+                sub_el(t, "studio", studio)
+                write_xml(dest_dir / "tvshow.nfo", t)
+                made.append("tvshow.nfo")
+            if land and not list(dest_dir.glob("fanart.*")):
+                made.append(save_image(land, dest_dir / "fanart").name)
+            if port and not list(dest_dir.glob("poster.*")):
+                made.append(save_image(port, dest_dir / "poster").name)
+        else:
+            if port:
+                made.append(save_image(port, dest_dir / (stem + "-poster")).name)
+            if land:
+                made.append(save_image(land, dest_dir / (stem + "-fanart")).name)
+    except Exception as e:
+        print(f"warning: image download failed for {url}: {e}", file=sys.stderr)
+    print("wrote: " + ", ".join(made))
+    return 0
+
+
+def metadata_many(urls, a):
+    failed = []
+    for n, url in enumerate(urls, 1):
+        print(f"=== [{n}] {url}", file=sys.stderr)
+        try:
+            write_metadata(url, a)
+        except KeyboardInterrupt:
+            raise
+        except (Exception, SystemExit) as e:
+            print(f"FAILED: {url}: {e}", file=sys.stderr)
+            failed.append(url)
+    if len(urls) > 1:
+        print(f"=== {len(urls) - len(failed)} ok, {len(failed)} failed", file=sys.stderr)
+    return 1 if failed else 0
+
+
 # ---------------------------------------------------------------- download one
 def download_one(url, a):
     """a: namespace with output, info_json, prefer_codec, keep, dry_run"""
@@ -1606,7 +1781,7 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-validate,download,selfupdate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-validate,download,download-metadata,selfupdate}")
 
     def dl_opts(p):
         p.add_argument("--prefer-codec", default="hevc",
@@ -1636,6 +1811,17 @@ def main():
                    help="also print current results in VALIDATE format")
     p = sub.add_parser("selfupdate", help="update this script from GitHub (asks first)")
     p.add_argument("--yes", action="store_true", help="update without asking")
+    def meta_opts(p):
+        p.add_argument("--force", action="store_true", help="overwrite existing .nfo files")
+        p.add_argument("--dry-run", action="store_true", help="only print what would be written")
+    p = sub.add_parser("list-download-metadata",
+                       help="write Kodi .nfo and image files for all videos of an index page")
+    list_opts(p)
+    meta_opts(p)
+    p = sub.add_parser("download-metadata",
+                       help="write Kodi .nfo and image files for URL, or URLs from stdin")
+    p.add_argument("url", nargs="?")
+    meta_opts(p)
     p = sub.add_parser("download", help="download URL, or URLs read from stdin")
     p.add_argument("url", nargs="?")
     p.add_argument("-o", "--output", help="output .mkv (default: <title>.mkv)")
@@ -1667,6 +1853,13 @@ def main():
         return list_titles(index_play_urls(a.index_url, a.trailers, a.extras, a.variants))
     if a.cmd == "list-download":
         return download_many(index_play_urls(a.index_url, a.trailers, a.extras, a.variants), a)
+    if a.cmd == "list-download-metadata":
+        return metadata_many(index_play_urls(a.index_url, a.trailers, a.extras, a.variants), a)
+    if a.cmd == "download-metadata":
+        if a.url:
+            return metadata_many([a.url], a)
+        urls = [l.strip() for l in sys.stdin if l.strip() and not l.lstrip().startswith("#")]
+        return metadata_many(urls, a)
     if a.cmd == "download":
         if a.url or a.info_json:
             return download_one(a.url, a)
@@ -1682,7 +1875,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 11)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 12)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1709,6 +1902,26 @@ if __name__ == "__main__":
 #   Multi-downloads continue after failures, print a summary, exit 1 if any
 #   failed. Must also work on Windows: call yt-dlp with --encoding utf-8 and
 #   read its output as UTF-8, set stdout/stderr errors="backslashreplace".
+#     download-metadata [URL]   (URLs from stdin without URL) and
+#     list-download-metadata INDEX_URL: no video, write Kodi files next to
+#                               where download puts the MKV (same name):
+#                               from "yt-dlp --print" of id, title,
+#                               description, series, season/episode numbers,
+#                               timestamp/upload_date, duration, thumbnails,
+#                               age_limit. Episodes (season and episode known,
+#                               same fallbacks as for file names): <name>.nfo
+#                               as <episodedetails> (title = cleaned episode
+#                               title, showtitle, season, episode, plot,
+#                               runtime in minutes, mpaa "FSK N", aired,
+#                               studio ZDF/ARD/ARTE, uniqueid) and
+#                               <name>-thumb.jpg; tvshow.nfo, fanart.*,
+#                               poster.* in the folder only if missing.
+#                               Movies: <movie> nfo (premiered instead of
+#                               aired), <name>-poster.*, <name>-fanart.*.
+#                               Images: largest 16:9 and largest portrait-like
+#                               (width/height or ZDF ?layout=WxH), keep JPEG
+#                               and PNG, convert others with ffmpeg to JPEG.
+#                               Skip existing .nfo unless --force; --dry-run.
 #     selfupdate [--yes]        fetch https://raw.githubusercontent.com/te36de/
 #                               vibecoding/main/mediathek/mediathek_mkv.py,
 #                               compare its VERSION with the running one,
