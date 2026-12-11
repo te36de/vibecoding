@@ -2,6 +2,17 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 23
+#   - Local state file .mediathek_mkv.json in the current directory: which
+#     episode URLs each series URL lists, which file name each episode URL
+#     maps to, and a log (series added, episode added/removed, downloaded,
+#     metadata written, renamed). Updated by list-download,
+#     list-download-metadata, download and download-metadata (atomic write,
+#     saved after every episode). Episodes whose file (or .nfo) is known and
+#     present are skipped without asking yt-dlp; known but missing files are
+#     reported as "seemingly deleted" and not downloaded again; list-title
+#     uses the known names. --refresh ignores the state and asks yt-dlp.
+#
 # Version 22
 #   - mtvdl-convert: an episode of a recognised series without any number is
 #     named Series.YYYY-MM-DD.Title.conv.mkv (broadcast date from <aired> or
@@ -232,7 +243,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 22
+VERSION = 23
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1370,6 +1381,85 @@ def list_validate(print_current=False):
     return 1 if failed else 0
 
 
+# ---------------------------------------------------------------- local state
+STATE_FILE = ".mediathek_mkv.json"
+
+
+def now_iso():
+    import datetime
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+class State:
+    """.mediathek_mkv.json in the current directory:
+    series   {index URL: {"episodes": [video keys], "updated": time}}
+    episodes {video key: {"url", "file" (MKV name), "nfo", "is_episode",
+                          "downloaded" (time), "metadata" (time)}}
+    log      [{"time", "event", ...}]"""
+
+    def __init__(self, path=STATE_FILE):
+        self.path = Path(path)
+        self.data = {"version": 1, "series": {}, "episodes": {}, "log": []}
+        self.dirty = False
+        if self.path.exists():
+            try:
+                d = json.loads(self.path.read_text(encoding="utf-8"))
+                for k, v in self.data.items():
+                    d.setdefault(k, v)
+                self.data = d
+            except Exception as e:
+                bad = self.path.with_name(self.path.name + ".bad")
+                print(f"warning: {self.path} unreadable ({e}); kept as {bad.name}, starting anew",
+                      file=sys.stderr)
+                os.replace(self.path, bad)
+
+    def ep(self, url):
+        return self.data["episodes"].get(video_key(url))
+
+    def set_ep(self, url, **kw):
+        e = self.data["episodes"].setdefault(video_key(url), {})
+        e["url"] = url
+        e.update({k: v for k, v in kw.items() if v is not None})
+        self.dirty = True
+
+    def log(self, event, **kw):
+        self.data["log"].append({"time": now_iso(), "event": event,
+                                 **{k: v for k, v in kw.items() if v is not None}})
+        self.dirty = True
+
+    def update_series(self, index_url, urls):
+        """remember which episodes a series URL lists; log added/removed ones"""
+        key = index_url.split("#")[0]
+        keys = list(dict.fromkeys(video_key(u) for u in urls))
+        old = self.data["series"].get(key)
+        if old is None:
+            self.log("series added", series=key, episodes=len(keys))
+        else:
+            before = set(old.get("episodes") or [])
+            for u in urls:
+                if video_key(u) not in before:
+                    e = self.ep(u) or {}
+                    self.log("episode added", series=key, url=u, file=e.get("file"))
+                    print(f"new episode: {e.get('file') or u}", file=sys.stderr)
+            for k in before - set(keys):
+                e = self.data["episodes"].get(k) or {}
+                self.log("episode removed", series=key, url=e.get("url") or k, file=e.get("file"))
+                print(f"removed from the Mediathek: {e.get('file') or e.get('url') or k}", file=sys.stderr)
+        for u in urls:
+            if not self.ep(u):
+                self.set_ep(u)
+        self.data["series"][key] = {"episodes": keys, "updated": now_iso()}
+        self.dirty = True
+
+    def save(self):
+        if not self.dirty:
+            return
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(self.data, indent=1, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.path)
+        self.dirty = False
+
+
 # ---------------------------------------------------------------- output names
 def output_stem(info, url, ep=None):
     """(file name without .mkv, [older names]) for a yt-dlp info dict"""
@@ -1390,11 +1480,16 @@ def output_stem(info, url, ep=None):
 INFO_FIELDS = "%(.{id,title,series,season_number,episode_number,webpage_url})j"
 
 
-def list_titles(urls):
+def list_titles(urls, a=None):
     """print the file names list-download would create (no download)"""
     from concurrent.futures import ThreadPoolExecutor
+    st = getattr(a, "state", None)
 
     def one(url):
+        e = st.ep(url) if st and not getattr(a, "refresh", False) else None
+        if e and e.get("file"):                 # known from .mediathek_mkv.json
+            return e["file"], (None if Path(e["file"]).exists() else
+                               "seemingly deleted" if e.get("downloaded") else None)
         r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
                             "--print", INFO_FIELDS, url], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=300)
@@ -1513,7 +1608,8 @@ def write_metadata(url, a, dest_dir=Path(".")):
     land, port = pick_images(info)
     is_episode = season is not None and episode is not None
     result = {"series": series, "studio": studio, "land": land, "port": port,
-              "is_episode": is_episode, "url": info.get("webpage_url") or url}
+              "is_episode": is_episode, "url": info.get("webpage_url") or url,
+              "nfo": nfo.name, "file": stem + ".mkv", "written": False}
     if nfo.exists() and not a.force:
         print(f"skip: {nfo} already exists (--force overwrites)", file=sys.stderr)
         return result
@@ -1557,6 +1653,7 @@ def write_metadata(url, a, dest_dir=Path(".")):
     except Exception as e:
         print(f"warning: image download failed for {url}: {e}", file=sys.stderr)
     print("wrote: " + ", ".join(made))
+    result["written"] = True
     return result
 
 
@@ -1688,10 +1785,27 @@ def write_series(r, a, series_url, dest_dir=Path(".")):
 def metadata_many(urls, a, series_url=None):
     failed = []
     series_done = False
+    st = getattr(a, "state", None)
     for n, url in enumerate(urls, 1):
         print(f"=== [{n}] {url}", file=sys.stderr)
+        e = st.ep(url) if st and not getattr(a, "refresh", False) and not a.force else None
+        if e and e.get("nfo"):                  # known from .mediathek_mkv.json: no yt-dlp
+            if Path(e["nfo"]).exists() and (not e.get("is_episode") or Path("tvshow.nfo").exists()):
+                print(f"skip: {e['nfo']} already exists", file=sys.stderr)
+                continue
+            if not Path(e["nfo"]).exists() and e.get("metadata"):
+                print(f"warning: {e['nfo']} seemingly deleted (written {e['metadata']}), "
+                      f"not writing again (--refresh to check)", file=sys.stderr)
+                continue
         try:
             r = write_metadata(url, a)
+            if st and r and not a.dry_run:
+                e = st.ep(url) or {}
+                st.set_ep(url, nfo=r["nfo"], is_episode=r["is_episode"], file=e.get("file") or r["file"],
+                          metadata=now_iso() if r["written"] else (e.get("metadata") or
+                                                                     (now_iso() if Path(r["nfo"]).exists() else None)))
+                if r["written"]:
+                    st.log("metadata", url=url, file=r["nfo"])
             if r and r["is_episode"] and not series_done:
                 series_done = True
                 su = getattr(a, "series_url", None) or series_url
@@ -1706,6 +1820,9 @@ def metadata_many(urls, a, series_url=None):
         except (Exception, SystemExit) as e:
             print(f"FAILED: {url}: {e}", file=sys.stderr)
             failed.append(url)
+        finally:
+            if st and not a.dry_run:
+                st.save()
     if len(urls) > 1:
         print(f"=== {len(urls) - len(failed)} ok, {len(failed)} failed", file=sys.stderr)
     return 1 if failed else 0
@@ -1713,7 +1830,9 @@ def metadata_many(urls, a, series_url=None):
 
 # ---------------------------------------------------------------- download one
 def download_one(url, a):
-    """a: namespace with output, info_json, prefer_codec, keep, dry_run"""
+    """a: namespace with output, info_json, prefer_codec, keep, dry_run,
+    state (State or None)"""
+    st = getattr(a, "state", None) if url else None
 
     if a.output and Path(a.output).exists():
         print(f"skip: {a.output} already exists", file=sys.stderr)
@@ -1755,8 +1874,13 @@ def download_one(url, a):
                 if not out.exists() and old != out and old.exists() and not a.dry_run:
                     os.rename(old, out)
                     print(f"renamed: {old} -> {out}", file=sys.stderr)
+                    if st:
+                        st.log("renamed", url=url, file=out.name, old=old.name)
         if out.exists():
             print(f"skip: {out} already exists", file=sys.stderr)
+            if st and not a.dry_run:
+                e = st.ep(url) or {}
+                st.set_ep(url, file=out.name, downloaded=e.get("downloaded") or now_iso())
             return 0
 
         print(f"title : {title}", file=sys.stderr)
@@ -1894,6 +2018,9 @@ def download_one(url, a):
         run(cmd)
         os.replace(tmp_out, out)   # same filesystem: .tmp lives in the output directory
         print(f"done: {out}", file=sys.stderr)
+        if st:
+            st.set_ep(url, file=out.name, downloaded=now_iso())
+            st.log("downloaded", url=url, file=out.name)
         return 0
     finally:
         if a.keep:
@@ -2228,8 +2355,20 @@ def selfupdate(assume_yes=False):
 def download_many(urls, a):
     ok = 0
     failed = []
+    st = getattr(a, "state", None)
     for n, url in enumerate(urls, 1):
         print(f"=== [{n}] {url}", file=sys.stderr)
+        e = st.ep(url) if st and not getattr(a, "refresh", False) and not a.output else None
+        if e and e.get("file"):                 # known from .mediathek_mkv.json: no yt-dlp
+            if Path(e["file"]).exists():
+                print(f"skip: {e['file']} already exists", file=sys.stderr)
+                ok += 1
+                continue
+            if e.get("downloaded"):
+                print(f"warning: {e['file']} seemingly deleted (downloaded {e['downloaded']}), "
+                      f"not downloading again (--refresh to check)", file=sys.stderr)
+                ok += 1
+                continue
         try:
             download_one(url, a)
             ok += 1
@@ -2238,6 +2377,9 @@ def download_many(urls, a):
         except (Exception, SystemExit) as e:
             print(f"FAILED: {url}: {e}", file=sys.stderr)
             failed.append(url)
+        finally:
+            if st and not a.dry_run:
+                st.save()
     print(f"=== {ok} ok, {len(failed)} failed", file=sys.stderr)
     for u in failed:
         print(f"failed: {u}", file=sys.stderr)
@@ -2255,6 +2397,8 @@ def main():
                        help="preferred video codec at equal resolution: hevc (default), avc1, "
                             "av01, vp9 or a vcodec prefix")
         p.add_argument("--max-height", type=int, help="limit video resolution, e.g. 1080")
+        p.add_argument("--refresh", action="store_true",
+                       help=f"ignore what {STATE_FILE} knows, ask yt-dlp again")
         p.add_argument("--keep", action="store_true", help="keep the temporary work directory")
         p.add_argument("--dry-run", action="store_true", help="only print what would be done")
 
@@ -2286,6 +2430,8 @@ def main():
         p.add_argument("--force", action="store_true",
                        help="overwrite existing .nfo files and series images")
         p.add_argument("--dry-run", action="store_true", help="only print what would be written")
+        p.add_argument("--refresh", action="store_true",
+                       help=f"ignore what {STATE_FILE} knows, ask yt-dlp again")
     p = sub.add_parser("list-download-metadata",
                        help="write Kodi .nfo and image files for all videos of an index page")
     list_opts(p)
@@ -2314,6 +2460,8 @@ def main():
     a = ap.parse_args()
     a.output = getattr(a, "output", None)
     a.info_json = getattr(a, "info_json", None)
+    a.state = State() if a.cmd in ("list-download", "list-download-metadata", "list-title",
+                                   "download", "download-metadata") else None
 
     if a.cmd == "list":
         for u in index_play_urls(a.index_url, a.trailers, a.extras, a.variants):
@@ -2326,12 +2474,19 @@ def main():
     if a.cmd == "selfupdate":
         return selfupdate(a.yes)
     if a.cmd == "list-title":
-        return list_titles(index_play_urls(a.index_url, a.trailers, a.extras, a.variants))
+        return list_titles(index_play_urls(a.index_url, a.trailers, a.extras, a.variants), a)
     if a.cmd == "list-download":
-        return download_many(index_play_urls(a.index_url, a.trailers, a.extras, a.variants), a)
+        urls = index_play_urls(a.index_url, a.trailers, a.extras, a.variants)
+        if not a.dry_run:
+            a.state.update_series(a.index_url, urls)
+            a.state.save()
+        return download_many(urls, a)
     if a.cmd == "list-download-metadata":
-        return metadata_many(index_play_urls(a.index_url, a.trailers, a.extras, a.variants), a,
-                             series_url=a.index_url)
+        urls = index_play_urls(a.index_url, a.trailers, a.extras, a.variants)
+        if not a.dry_run:
+            a.state.update_series(a.index_url, urls)
+            a.state.save()
+        return metadata_many(urls, a, series_url=a.index_url)
     if a.cmd == "download-metadata":
         if a.url:
             return metadata_many([a.url], a)
@@ -2339,7 +2494,11 @@ def main():
         return metadata_many(urls, a)
     if a.cmd == "download":
         if a.url or a.info_json:
-            return download_one(a.url, a)
+            try:
+                return download_one(a.url, a)
+            finally:
+                if not a.dry_run:
+                    a.state.save()
         if a.output:
             ap.error("-o needs a single URL")
         urls = [l.strip() for l in sys.stdin if l.strip() and not l.lstrip().startswith("#")]
@@ -2352,7 +2511,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 22)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 23)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2598,6 +2757,24 @@ if __name__ == "__main__":
 #   underscore name without SxxEyy, or SxxEyy with the uncleaned title)
 #   rename it and skip.
 #   -o OUT.mkv sets the name explicitly (single download only).
+#
+# Prompt 6b (local state):
+#   Keep .mediathek_mkv.json (JSON, current directory, written atomically
+#   via temp file + rename, saved after each episode; an unreadable file is
+#   kept as .bad and a new one started): "series" {index URL: {"episodes":
+#   [video keys], "updated"}}, "episodes" {video key: {"url", "file" (MKV
+#   name), "nfo", "is_episode", "downloaded", "metadata"}}, "log" [{"time",
+#   "event", ...}]. list-download and list-download-metadata record the
+#   episode list of the index URL and log "series added" the first time,
+#   then "episode added" / "episode removed" (with the file name if known)
+#   for every change, also printed. Log "downloaded", "metadata" (an .nfo
+#   written) and "renamed" (older file name). download, list-download,
+#   download-metadata, list-download-metadata: if the state knows the file
+#   (.nfo) of an episode and it exists, skip without yt-dlp (metadata: and
+#   tvshow.nfo exists for episodes); if it was downloaded/written before but
+#   is gone, warn "seemingly deleted" and do not fetch it again. list-title
+#   prints known names without yt-dlp. --refresh ignores the state. Not in
+#   --dry-run.
 #
 # Prompt 7:
 #   Add a changelog comment at the top (numeric versions) and this prompt
