@@ -2,6 +2,21 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 24
+#   - ARD series are listed via the ARD page-gateway API (grouping page with
+#     seasoned=true: one widget per season, paged), so all seasons of long
+#     series are found (In aller Freundschaft: 29 seasons, 1155 episodes;
+#     an episode published twice with the same number and title is listed
+#     once).
+#     Short show URLs like ardmediathek.de/inallerfreundschaft are resolved
+#     via their first series link ("Zu den Staffeln"). No yt-dlp call for
+#     the listing any more (old page links + yt-dlp method kept as fallback).
+#   - ARD trailers (EXTRA_TRAILER) need --trailers, other ARD extras
+#     (making-of, interviews, outtakes, bonus) now need --extras, AD/DGS
+#     versions (incl. "Staffel N mit Audiodeskription") --variants.
+#     Babylon Berlin validation: 49 episodes (making-of etc. are extras).
+#   - list-validate: an entry may be a number = minimum episode count.
+#
 # Version 23
 #   - Local state file .mediathek_mkv.json in the current directory: which
 #     episode URLs each series URL lists, which file name each episode URL
@@ -243,7 +258,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 23
+VERSION = 24
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -976,7 +991,133 @@ def ard_ytdlp_entries(index_url):
         return []
 
 
+ARD_API = "https://api.ardmediathek.de/page-gateway"
+ARD_GROUPING_RE = re.compile(r'/(?:serie|sendung)/([a-z0-9-]+)/(?:staffel-\d+/)?(Y3Jp[A-Za-z0-9_=-]+)')
+ARD_SXEY_RE = re.compile(r'\(S(\d+)/E(\d+)\)')
+ARD_VARIANT_TITLE_RE = re.compile(r'Audiodeskription|Gebärdensprache|Originalversion|\bOmU\b|'
+                                  r'Hörfassung|Klare Sprache', re.I)
+
+
+def ard_slug(s):
+    """URL slug as the ARD Mediathek builds it from a title"""
+    import unicodedata
+    s = s.lower()
+    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")):
+        s = s.replace(a, b)
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+
+
+def ard_widget_teasers(w):
+    """all teasers of a page-gateway widget, fetching further pages"""
+    import urllib.parse
+    ts = list(w.get("teasers") or [])
+    total = (w.get("pagination") or {}).get("totalElements") or 0
+    href = ((w.get("links") or {}).get("self") or {}).get("href")
+    if len(ts) >= total or not href:
+        return ts
+    if href.startswith("/"):
+        href = "https://api.ardmediathek.de" + href
+    base, _, q = href.partition("?")
+    params = dict(urllib.parse.parse_qsl(q))
+    ts, page = [], 0
+    while len(ts) < total:
+        params.update(pageNumber=str(page), pageSize="200")
+        new = json.loads(http_get(base + "?" + urllib.parse.urlencode(params))).get("teasers") or []
+        if not new:
+            break
+        ts += new
+        page += 1
+    return ts
+
+
+def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
+    """Episodes of an ARD series via the page-gateway API: the grouping page
+    with seasoned=true has one widget per season (and per audio description
+    season) plus one with all items of the show (extras, trailers, episodes
+    not in any season). Short show URLs (ardmediathek.de/inallerfreundschaft)
+    are resolved via the first series link on the page ("Zu den Staffeln").
+    None if the URL can't be resolved."""
+    from concurrent.futures import ThreadPoolExecutor
+    m = ARD_GROUPING_RE.search(index_url)
+    if not m:
+        m = ARD_GROUPING_RE.search(http_get(index_url))
+        if not m:
+            return None
+        print(f"ard: series {ARD}{m.group(0)}", file=sys.stderr)
+    show, gid = m.groups()
+    j = json.loads(http_get(f"{ARD_API}/pages/ard/grouping/{gid}?seasoned=true&embedded=true"))
+    widgets = [w for w in j.get("widgets") or []
+               if w.get("compilationType") in ("itemsOfSeason", "itemsOfShow")]
+    widgets.sort(key=lambda w: w.get("compilationType") != "itemsOfSeason")
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        lists = list(ex.map(ard_widget_teasers, widgets))
+
+    episodes, specials, seen = [], [], set()
+    skipped = {"variant": 0, "trailer": 0, "extra": 0, "duplicate": 0}
+    n_seasons, dup = 0, set()
+    for w, ts in zip(widgets, lists):
+        wvariant = bool(ARD_VARIANT_TITLE_RE.search(w.get("title") or ""))
+        if w.get("compilationType") == "itemsOfSeason" and not wvariant:
+            n_seasons += 1
+        for t in ts:
+            tid = t.get("id")
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            title = t.get("longTitle") or t.get("mediumTitle") or t.get("shortTitle") or ""
+            kind = t.get("coreAssetType") or ""
+            if kind == "EXTRA_TRAILER" or (kind.startswith("EXTRA") and title.startswith("Trailer")):
+                if not trailers:
+                    skipped["trailer"] += 1
+                    continue
+            elif kind.startswith("EXTRA"):
+                if not extras:
+                    skipped["extra"] += 1
+                    continue
+            if (wvariant or ARD_VARIANT_TITLE_RE.search(title)) and not variants:
+                skipped["variant"] += 1
+                continue
+            target = (t.get("links") or {}).get("target") or {}
+            chan = (target.get("partner") or "ard").lower()
+            u = f"{ARD}/video/{show}/{ard_slug(title) or 'video'}/{chan}/{tid}"
+            em = ARD_SXEY_RE.search(title)
+            if em:
+                key = (int(em.group(1)), int(em.group(2)), ard_slug(title), wvariant)
+                if key in dup:          # same episode published twice (S05/E20)
+                    skipped["duplicate"] += 1
+                    continue
+                dup.add(key)
+                episodes.append(((key[0], key[1], ard_slug(title[em.end():])), u))
+            elif kind.startswith("EXTRA"):
+                specials.append(u)
+            else:
+                sm = ARD_EP_RE.search(ard_slug(title))
+                if sm:
+                    episodes.append(((int(sm.group(1)), int(sm.group(2)), sm.group(3) or ""), u))
+                else:
+                    specials.append(u)
+    episodes.sort()
+    print(f"ard: {j.get('title') or show}: {n_seasons} seasons, {len(episodes)} episodes, "
+          f"{len(specials)} specials/extras; skipped {skipped['variant']} AD/DGS versions "
+          f"(--variants), {skipped['trailer']} trailers (--trailers), "
+          f"{skipped['extra']} extras (--extras)"
+          + (f", {skipped['duplicate']} duplicates" if skipped["duplicate"] else ""), file=sys.stderr)
+    return [u for _, u in episodes] + specials
+
+
 def ard_play_urls(index_url, trailers=False, extras=False, variants=False):
+    try:
+        urls = ard_api_play_urls(index_url, trailers, extras, variants)
+        if urls:
+            return urls
+    except Exception as e:
+        print(f"warning: ARD API listing failed for {index_url}: {e}; "
+              f"falling back to page links + yt-dlp", file=sys.stderr)
+    return ard_html_play_urls(index_url, trailers, extras, variants)
+
+
+def ard_html_play_urls(index_url, trailers=False, extras=False, variants=False):
     """Episodes of an ARD Mediathek series: yt-dlp's flat playlist plus the
     videos linked from all season pages (yt-dlp misses specials). Episode
     numbers come from the URL slug (...-s05-e09); audio description and sign
@@ -1128,6 +1269,9 @@ def index_play_urls(index_url, trailers=False, extras=False, variants=False):
 # Regenerate an entry with
 #   mediathek_mkv.py list-validate --print-current
 VALIDATE = {
+    # long-running series: number = minimum count of episodes
+    # (the short show URL is resolved via its "Zu den Staffeln" series link)
+    "https://www.ardmediathek.de/inallerfreundschaft": 1155,
     "https://www.zdf.de/james-bond-filme-collection-100": [
         "https://www.zdf.de/play/filme/james-bond-007---der-spion-der-mich-liebte-movie-100/james-bond-007---der-spion-der-mich-liebte-100",
         "https://www.zdf.de/play/filme/james-bond-007---im-geheimdienst-ihrer-majestaet-movie-100/james-bond-007---im-geheimdienst-ihrer-majestaet-102",
@@ -1259,9 +1403,6 @@ VALIDATE = {
         "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzhjYzZkMTljLWM2YmQtNDcyZi1iODQ5LTEzNmI5ZDdlYjExYV9nYW56ZVNlbmR1bmc",
         "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzU2NTVlMzExLWVlYzUtNGExYy05OGZiLThmZDA3Mjc3ZTEwMF9nYW56ZVNlbmR1bmc",
         "https://www.ardmediathek.de/video/Y3JpZDovL3N3ci5kZS9hZXgvbzIzNDkyMDY",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS92aWRlby1ERUctLTMxNzg1OQ",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS92aWRlby0xNjc3MQ",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS92aWRlby0xNDc2",
     ],
     "https://www.arte.tv/de/videos/RC-028051/mix-tape/": [
         "https://www.arte.tv/de/videos/129329-001-A/",
@@ -1352,6 +1493,16 @@ def list_validate(print_current=False):
             failed += 1
             continue
         current[index_url] = got
+        if isinstance(expected, int):
+            n = len(set(map(video_key, got)))
+            current[index_url] = n
+            if n < expected or n != len(got):
+                failed += 1
+                print(f"FAIL  {index_url}  (expected at least {expected}, got {n}"
+                      f"{', with duplicates' if n != len(got) else ''})")
+            else:
+                print(f"OK    {index_url}  ({n} URLs, at least {expected})")
+            continue
         # compare by video ID (last path component), so URL spellings may differ
         gk = {video_key(u): u for u in got}
         ek = {video_key(u): u for u in expected}
@@ -1372,6 +1523,9 @@ def list_validate(print_current=False):
     if print_current:
         print("VALIDATE = {")
         for k, v in current.items():
+            if isinstance(v, int):
+                print(f"    {k!r}: {v},")
+                continue
             print(f"    {k!r}: [")
             for u in v:
                 print(f"        {u!r},")
@@ -2659,7 +2813,22 @@ if __name__ == "__main__":
 #   "canonical":"<slug>"), keep only numbered episodes (others need
 #   --extras), sort by season/episode. Fetch pages in parallel (8 threads).
 #   ARD Mediathek series pages, e.g. https://www.ardmediathek.de/serie/
-#   babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1:
+#   babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1,
+#   or short show URLs like https://www.ardmediathek.de/inallerfreundschaft
+#   (use the first /serie/<show>/staffel-N/<id>/ link on that page, the "Zu
+#   den Staffeln" link): get https://api.ardmediathek.de/page-gateway/pages/
+#   ard/grouping/<id>?seasoned=true&embedded=true; its widgets with
+#   compilationType itemsOfSeason ("Staffel N", "Staffel N mit
+#   Audiodeskription") and itemsOfShow (everything, incl. extras) hold
+#   teasers (id, longTitle "Folge 1131: Titel (S29/E01)", coreAssetType
+#   EPISODE/SECTION/EXTRA_TRAILER/EXTRA_*, links.target.partner); fetch the
+#   remaining pages via the widget's links.self.href with pageNumber and
+#   pageSize=200. Build /video/<show>/<slug of longTitle>/<partner>/<id>,
+#   numbers from "(Sxx/Eyy)"; EXTRA_TRAILER only with --trailers, other
+#   EXTRA_* only with --extras, AD/DGS/OmU titles or AD season widgets only
+#   with --variants; list an episode with identical (Sxx/Eyy) and title only
+#   once. Must find all 1155 episodes of In aller Freundschaft.
+#   If the API fails, fall back to the older method:
 #   combine "yt-dlp --flat-playlist -J URL" with the
 #   /video/<show>/<slug>/<channel>/<id> links of the page and of all its
 #   season pages (/serie/<show>/staffel-N/<id>/N, same show only), since
@@ -2685,7 +2854,8 @@ if __name__ == "__main__":
 # Prompt 3 (list-validate):
 #   Store a table VALIDATE {index_url: [expected play URLs]} in the script
 #   (the 25 James Bond movies, 6 Ludwig episodes, 43 Doppelhaushaelfte
-#   episodes, Babylon Berlin: 49 episodes + 3 specials), run list on each,
+#   episodes, Babylon Berlin: 49 episodes; In aller Freundschaft as a number:
+#   at least 1155 episodes), run list on each,
 #   (ARTE: Mix Tape 8, Beforeigners 12, Twin Peaks 48), compare as sets of
 #   video ids (ARTE programme id, else last URL path component; report missing,
 #   extra, duplicates), --print-current prints the current results as a new
