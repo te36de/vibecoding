@@ -2,6 +2,15 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 22
+#   - mtvdl-convert: an episode of a recognised series without any number is
+#     named Series.YYYY-MM-DD.Title.conv.mkv (broadcast date from <aired> or
+#     the file name) and gets an <episodedetails> .nfo without season/episode
+#     (previously only Title.conv.mkv).
+#   - The new .nfo keeps the full mtv_dl broadcast time and the geo area
+#     (MediathekView "country") in an XML comment, since Kodi has no field
+#     for them.
+#
 # Version 21
 #   - mtvdl-convert: "Folge: 728" (also "Folge.", "Folge #", "Folge -") is
 #     recognised as a running episode number like "Folge 728".
@@ -223,7 +232,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 21
+VERSION = 22
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2044,9 +2053,16 @@ def mtvdl_convert(files, a):
         if not split_dir_series(title, dir_name) and \
                 not split_dir_series(mtvdl_title_from_filename(stem), dir_name):
             print(f"note: title does not start with the directory name {dir_name!r}", file=sys.stderr)
+        # date of broadcast: .nfo <aired>, else the mtv_dl file name prefix
+        dm = re.match(r"(\d{4}-\d{2}-\d{2})", meta.get("aired") or "") or re.match(r"(\d{4}-\d{2}-\d{2})", stem)
+        aired_day = dm.group(1) if dm else None
+        is_series = episode is not None or bool(series and ep_title)
         if episode is not None:
             out_stem = f"{file_name(series)}.S{season:02d}E{episode:0{4 if wide else 2}d}" + \
                 (f".{file_name(ep_title)}" if ep_title else "")
+        elif is_series:                # series known, number not: Series.YYYY-MM-DD.Title
+            print(f"warning: no episode number in {title!r}, using the broadcast date", file=sys.stderr)
+            out_stem = file_name(series) + (f".{aired_day}" if aired_day else "") + f".{file_name(ep_title)}"
         else:
             print(f"warning: no season/episode found in {title!r}", file=sys.stderr)
             out_stem = file_name(title)
@@ -2121,9 +2137,12 @@ def mtvdl_convert(files, a):
                 for t in temps:
                     t.unlink(missing_ok=True)
             os.replace(tmp, mkv)
-            if nfo.is_file() or episode is not None:
-                is_ep = episode is not None
+            if nfo.is_file() or is_series:
+                is_ep = is_series
                 root = ET.Element("episodedetails" if is_ep else "movie")
+                lost = [f"{k} {meta[k]}" for k in ("aired", "country") if meta.get(k)]
+                if lost:                        # what Kodi has no field for (country = geo area)
+                    root.append(ET.Comment(" mtv_dl: " + ", ".join(lost).replace("country", "geo") + " "))
                 sub_el(root, "title", (ep_title or f"Folge {episode}") if is_ep else title)
                 if is_ep:
                     sub_el(root, "showtitle", series)
@@ -2131,7 +2150,7 @@ def mtvdl_convert(files, a):
                     sub_el(root, "episode", episode)
                 sub_el(root, "plot", meta.get("plot"))
                 sub_el(root, "year", year)
-                sub_el(root, "aired" if is_ep else "premiered", (meta.get("aired") or "")[:10] or None)
+                sub_el(root, "aired" if is_ep else "premiered", aired_day if is_ep else (meta.get("aired") or "")[:10] or None)
                 sub_el(root, "studio", meta.get("studio"))
                 sub_el(root, "uniqueid", meta.get("uniqueid"), type=meta.get("uniqueid_type") or "mtv_dl",
                        default="true")
@@ -2333,7 +2352,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 21)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 22)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2430,7 +2449,10 @@ if __name__ == "__main__":
 #                               or at the start of the plot, optionally after
 #                               a rerun marker "WH", "Wdh.", "Wiederholung:"
 #                               -> S01ENNNN with
-#                               four digits when no season is given),
+#                               four digits when no season is given; if a
+#                               series is recognised but no number exists:
+#                               Series.YYYY-MM-DD.Title with the broadcast
+#                               date, .nfo without season/episode),
 #                               else tagline is the series unless it contains
 #                               " - " (a category). Output .out/
 #                               Series.SxxEyy[.Episode_title].conv.mkv (the
@@ -2445,7 +2467,10 @@ if __name__ == "__main__":
 #                               "Folge k", showtitle, season, episode, plot,
 #                               year from "(YYYY)"/"Fernsehfilm ... YYYY" in
 #                               the plot, aired date, studio, uniqueid with
-#                               the original type), .out/tvshow.nfo if
+#                               the original type; an XML comment keeps
+#                               the full aired time and the geo "country"
+#                               of mtv_dl, which Kodi has no field for),
+#                               .out/tvshow.nfo if
 #                               missing (a category tagline as <genre>).
 #                               Skip existing .mkv; never touch
 #                               sources; write via a temp name; --dry-run.
