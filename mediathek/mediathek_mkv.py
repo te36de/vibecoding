@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 17
+#   - mtvdl-convert: the directory name is taken from $PWD (as seen in the
+#     shell, also through a symlink) instead of the physical path; a note is
+#     printed when the title does not start with the directory name.
+#
 # Version 16
 #   - mtvdl-convert: series name from the current directory when the title
 #     starts with it, compared loosely (case, blanks, "_", "-"): in
@@ -195,7 +200,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 16
+VERSION = 17
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1948,6 +1953,19 @@ def mtvdl_nfo(path):
     return f
 
 
+def current_dir_name():
+    """name of the current directory as the user sees it: $PWD (logical path,
+    keeps the name of a symlink the shell went through) if it is the same
+    directory, else the physical one"""
+    pwd = os.environ.get("PWD")
+    try:
+        if pwd and os.path.samefile(pwd, "."):
+            return Path(pwd).name
+    except OSError:
+        pass
+    return Path.cwd().name
+
+
 def mtvdl_convert(files, a):
     out_dir = Path(".out")
     failed = 0
@@ -1979,7 +1997,7 @@ def mtvdl_convert(files, a):
                 print(f"warning: no {stem}.srt or {stem}.xml", file=sys.stderr)
         title = meta.get("title") or mtvdl_title_from_filename(stem)
         num = lambda k: int(meta[k]) if (meta.get(k) or "").isdigit() else None
-        dir_name = Path.cwd().name
+        dir_name = current_dir_name()
         series, season, episode, ep_title = mtvdl_name(title, meta.get("tagline"),
                                                        num("season"), num("episode"), dir_name)
         if episode is None:            # try the file name too
@@ -1987,6 +2005,9 @@ def mtvdl_convert(files, a):
                                                     dir_name=dir_name)
             if episode2 is not None:
                 series, season, episode, ep_title = s2, season2, episode2, ep2
+        if not split_dir_series(title, dir_name) and \
+                not split_dir_series(mtvdl_title_from_filename(stem), dir_name):
+            print(f"note: title does not start with the directory name {dir_name!r}", file=sys.stderr)
         if episode is not None:
             out_stem = f"{file_name(series)}.S{season:02d}E{episode:02d}" + \
                 (f".{file_name(ep_title)}" if ep_title else "")
@@ -2271,7 +2292,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 16)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 17)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2353,7 +2374,9 @@ if __name__ == "__main__":
 #                               to grow): "(k/M)" -> episode k, "(S01/E09)"
 #                               -> S01E09, "Staffel N" -> season, season
 #                               default 1; if the title starts with the
-#                               current directory's name (compared on
+#                               current directory's name ($PWD if it is the
+#                               same directory, else the physical one; note
+#                               on stderr if it does not match; compared on
 #                               lower-case letters/digits only), that name
 #                               ("_" -> " ") is the series and the rest the
 #                               episode title ("Diese Drombuschs-Der falsche
