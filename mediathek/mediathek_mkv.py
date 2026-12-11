@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 18
+#   - mtvdl-convert names its output Series.SxxEyy[.Title].conv.mkv / .conv.nfo
+#     so converted files are distinguishable and download, list-download and
+#     list-download-metadata do not treat those episodes as already present.
+#
 # Version 17
 #   - mtvdl-convert: the directory name is taken from $PWD (as seen in the
 #     shell, also through a symlink) instead of the physical path; a note is
@@ -200,7 +205,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 17
+VERSION = 18
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2014,6 +2019,8 @@ def mtvdl_convert(files, a):
         else:
             print(f"warning: no season/episode found in {title!r}", file=sys.stderr)
             out_stem = file_name(title)
+        # ".conv" marks converted files: download & co. do not see them as present
+        out_stem += ".conv"
         mkv, onfo = out_dir / (out_stem + ".mkv"), out_dir / (out_stem + ".nfo")
         ym = re.search(r"\((19\d\d|20\d\d)\)", meta.get("plot") or "") or \
             re.search(r"\b(?:Fernsehfilm|Spielfilm|Serie|Miniserie)\b[^.\n]{0,40}?\b(19\d\d|20\d\d)\b",
@@ -2292,7 +2299,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 17)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 18)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2386,7 +2393,10 @@ if __name__ == "__main__":
 #                               names); else "Series - Episode title" splits,
 #                               else tagline is the series unless it contains
 #                               " - " (a category). Output .out/
-#                               Series.SxxEyy[.Episode_title].mkv: ffmpeg
+#                               Series.SxxEyy[.Episode_title].conv.mkv (the
+#                               ".conv" keeps download & co. from treating
+#                               the episode as present; .nfo likewise
+#                               .conv.nfo): ffmpeg
 #                               -map 0:v -map 0:a + SRT, copy, -c:s srt,
 #                               -sub_charenc CP1252 if the SRT is not UTF-8,
 #                               language=deu on the SRT and on audio streams
