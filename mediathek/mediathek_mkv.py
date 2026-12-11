@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 15
+#   - mtvdl-convert also uses a same-named .xml/.ttml (EBU-TT-D, as ARD and
+#     ZDF deliver it): muxed as coloured ASS before the SRT; if there is no
+#     .srt, the SRT track is generated from the XML.
+#
 # Version 14
 #   - New command mtvdl-convert FILE.mp4 ...: converts mtv_dl downloads
 #     (with same-named .srt and .nfo if present) into
@@ -183,7 +188,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 14
+VERSION = 15
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1933,9 +1938,11 @@ def mtvdl_convert(files, a):
                 print(f"warning: {nfo}: {e}", file=sys.stderr)
         else:
             print(f"warning: no {nfo}", file=sys.stderr)
+        ttml = next((Path(stem + e) for e in (".xml", ".ttml") if Path(stem + e).is_file()), None)
         if not srt.is_file():
-            print(f"warning: no {srt}", file=sys.stderr)
             srt = None
+            if not ttml:
+                print(f"warning: no {stem}.srt or {stem}.xml", file=sys.stderr)
         title = meta.get("title") or mtvdl_title_from_filename(stem)
         num = lambda k: int(meta[k]) if (meta.get(k) or "").isdigit() else None
         series, season, episode, ep_title = mtvdl_name(title, meta.get("tagline"),
@@ -1955,7 +1962,9 @@ def mtvdl_convert(files, a):
             re.search(r"\b(?:Fernsehfilm|Spielfilm|Serie|Miniserie)\b[^.\n]{0,40}?\b(19\d\d|20\d\d)\b",
                       meta.get("plot") or "")
         year = ym.group(1) if ym else None
-        print(f"{arg} -> {mkv}" + (f" (+{srt.name})" if srt else "") + (f", {onfo.name}" if nfo.is_file() else ""))
+        subs_desc = [x.name for x in (ttml, srt) if x]
+        print(f"{arg} -> {mkv}" + (f" (+{', '.join(subs_desc)})" if subs_desc else "")
+              + (f", {onfo.name}" if nfo.is_file() else ""))
         if a.dry_run:
             continue
         if mkv.exists():
@@ -1968,23 +1977,54 @@ def mtvdl_convert(files, a):
                                  "-show_entries", "stream_tags=language", "-of", "json", str(src)],
                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
             streams = json.loads(pr.stdout or "{}").get("streams", [])
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", str(src)]
-            if srt:
+            # EBU-TT-D/TTML (.xml): coloured ASS, and the SRT too if none exists
+            temps, ass_file, srt_from_ttml = [], None, None
+            if ttml:
                 try:
-                    srt.read_bytes().decode("utf-8")
+                    events, fontsize = ttml_to_events(ttml.read_bytes())
+                    if events:
+                        ass_file = out_dir / ("." + out_stem + ".ass")
+                        ass_file.write_text(write_ass(events, title, fontsize), encoding="utf-8")
+                        temps.append(ass_file)
+                        if not srt:
+                            srt_from_ttml = out_dir / ("." + out_stem + ".srt")
+                            srt_from_ttml.write_text(write_srt(events), encoding="utf-8")
+                            temps.append(srt_from_ttml)
+                    else:
+                        print(f"warning: {ttml}: no cues", file=sys.stderr)
+                except Exception as e:
+                    print(f"warning: {ttml}: {e}", file=sys.stderr)
+            srt_in = srt or srt_from_ttml
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", str(src)]
+            subs = []                           # (input index, codec, title)
+            if ass_file:
+                cmd += ["-i", str(ass_file)]
+                subs.append(("ass", "Deutsch (ASS)"))
+            if srt_in:
+                try:
+                    srt_in.read_bytes().decode("utf-8")
                 except UnicodeDecodeError:
                     cmd += ["-sub_charenc", "CP1252"]
-                cmd += ["-i", str(srt)]
-            cmd += ["-map", "0:v", "-map", "0:a"] + (["-map", "1:0"] if srt else [])
-            cmd += ["-c:v", "copy", "-c:a", "copy"] + (["-c:s", "srt"] if srt else [])
+                cmd += ["-i", str(srt_in)]
+                subs.append(("srt", "Deutsch (SRT)"))
+            cmd += ["-map", "0:v", "-map", "0:a"]
+            for i in range(len(subs)):
+                cmd += ["-map", f"{i + 1}:0"]
+            cmd += ["-c:v", "copy", "-c:a", "copy"]
+            for i, (codec, stitle) in enumerate(subs):
+                cmd += [f"-c:s:{i}", "copy" if codec == "ass" else "srt",
+                        f"-metadata:s:s:{i}", "language=deu", f"-metadata:s:s:{i}", f"title={stitle}",
+                        f"-disposition:s:{i}", "0"]
             for i, st in enumerate(streams):
                 if (st.get("tags") or {}).get("language", "und") in ("und", ""):
                     cmd += [f"-metadata:s:a:{i}", "language=deu"]
-            if srt:
-                cmd += ["-metadata:s:s:0", "language=deu", "-metadata:s:s:0", "title=Deutsch (SRT)"]
             cmd += ["-metadata", f"title={title}"]
             tmp = out_dir / ("." + out_stem + ".partial.mkv")
-            run(cmd + [str(tmp)])
+            try:
+                run(cmd + [str(tmp)])
+            finally:
+                for t in temps:
+                    t.unlink(missing_ok=True)
             os.replace(tmp, mkv)
             if nfo.is_file() or episode is not None:
                 is_ep = episode is not None
@@ -2195,7 +2235,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 14)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 15)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2263,7 +2303,10 @@ if __name__ == "__main__":
 #                               when tvshow.nfo is ours without <plot>.
 #     mtvdl-convert FILE.mp4 ...  convert mtv_dl downloads for Kodi; reject
 #                               arguments that are not plain file names in
-#                               the current directory. Per X.mp4 use X.srt
+#                               the current directory. Per X.mp4 use X.srt,
+#                               X.xml/X.ttml (EBU-TT-D: converted with the
+#                               TTML parser into a coloured ASS track before
+#                               the SRT; SRT generated from it if no X.srt)
 #                               and X.nfo if present (warn otherwise). The
 #                               mtv_dl .nfo is a <movie> (uniqueid
 #                               type=hash, title, tagline = MediathekView
