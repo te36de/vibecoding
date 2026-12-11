@@ -2,6 +2,13 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 16
+#   - mtvdl-convert: series name from the current directory when the title
+#     starts with it, compared loosely (case, blanks, "_", "-"): in
+#     Diese_Drombuschs/ "Diese Drombuschs-Der falsche Weg (S04_E04)-0927145264"
+#     -> Diese_Drombuschs.S04E04.Der_falsche_Weg.mkv. Trailing MediathekView
+#     ids ("-0927145264") are removed from file names.
+#
 # Version 15
 #   - mtvdl-convert also uses a same-named .xml/.ttml (EBU-TT-D, as ARD and
 #     ZDF deliver it): muxed as coloured ASS before the SRT; if there is no
@@ -188,7 +195,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 15
+VERSION = 16
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1870,16 +1877,40 @@ MTVDL_STAFFEL_RE = re.compile(r"\s*-?\s*\bStaffel\s+(\d+)\b", re.I)
 
 
 def mtvdl_title_from_filename(stem):
-    """'2024-06-06 19_40_00 Das Haus am Hang (1_6)' -> 'Das Haus am Hang (1/6)'"""
+    """'2024-06-06 19_40_00 Das Haus am Hang (1_6)' -> 'Das Haus am Hang (1/6)',
+    'Diese Drombuschs-Der falsche Weg (S04_E04)-0927145264'
+    -> 'Diese Drombuschs-Der falsche Weg (S04/E04)'"""
     t = MTVDL_PREFIX_RE.sub("", stem)
+    t = re.sub(r"-\d{6,}$", "", t)                     # trailing MediathekView id
     t = re.sub(r"\((\d+)_(\d+)\)", r"(\1/\2)", t)
     return re.sub(r"\(S(\d+)_E(\d+)\)", r"(S\1/E\2)", t)
 
 
-def mtvdl_name(title, tagline=None, season=None, episode=None):
+def loose(s):
+    """compare key: lower case letters and digits only"""
+    return re.sub(r"[\W_]+", "", (s or "").lower())
+
+
+def split_dir_series(t, dir_name):
+    """if t starts (loosely: case, blanks, '_', '-') with the directory name,
+    return (series from the directory, rest of t), else None"""
+    key = loose(dir_name)
+    if not key:
+        return None
+    acc, i = "", 0
+    while i < len(t) and len(acc) < len(key):
+        acc += loose(t[i])
+        i += 1
+    if acc != key or (i < len(t) and t[i - 1].isalnum() and t[i].isalnum() and loose(t[i])):
+        return None
+    return re.sub(r"[_\s]+", " ", dir_name).strip(), t[i:].strip(" -–—:|·_")
+
+
+def mtvdl_name(title, tagline=None, season=None, episode=None, dir_name=None):
     """(series, season, episode, episode title) from an mtv_dl title; the
-    rules will grow with more series. tagline is MediathekView's "Thema":
-    used as series name unless it looks like a category ("A - B")."""
+    rules will grow with more series. Series name: the current directory if
+    the title starts with it (loosely), else "Series - Episode", else
+    tagline (MediathekView's "Thema") unless it looks like a category."""
     t = title or ""
     m = MTVDL_SE_RE.search(t)
     if m:
@@ -1898,7 +1929,10 @@ def mtvdl_name(title, tagline=None, season=None, episode=None):
     if episode is not None and season is None:
         season = 1
     series, ep_title = t, ""
-    if " - " in t:
+    ds = split_dir_series(t, dir_name) if dir_name else None
+    if ds:
+        series, ep_title = ds
+    elif " - " in t:
         series, ep_title = [x.strip() for x in t.split(" - ", 1)]
     elif tagline and " - " not in tagline and tagline.strip().lower() != t.lower():
         series, ep_title = tagline.strip(), t
@@ -1945,10 +1979,12 @@ def mtvdl_convert(files, a):
                 print(f"warning: no {stem}.srt or {stem}.xml", file=sys.stderr)
         title = meta.get("title") or mtvdl_title_from_filename(stem)
         num = lambda k: int(meta[k]) if (meta.get(k) or "").isdigit() else None
+        dir_name = Path.cwd().name
         series, season, episode, ep_title = mtvdl_name(title, meta.get("tagline"),
-                                                       num("season"), num("episode"))
+                                                       num("season"), num("episode"), dir_name)
         if episode is None:            # try the file name too
-            s2, season2, episode2, ep2 = mtvdl_name(mtvdl_title_from_filename(stem), meta.get("tagline"))
+            s2, season2, episode2, ep2 = mtvdl_name(mtvdl_title_from_filename(stem), meta.get("tagline"),
+                                                    dir_name=dir_name)
             if episode2 is not None:
                 series, season, episode, ep_title = s2, season2, episode2, ep2
         if episode is not None:
@@ -2235,7 +2271,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 15)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 16)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2316,7 +2352,15 @@ if __name__ == "__main__":
 #                               -> "Das Haus am Hang (1/6)"). Rules (expected
 #                               to grow): "(k/M)" -> episode k, "(S01/E09)"
 #                               -> S01E09, "Staffel N" -> season, season
-#                               default 1; "Series - Episode title" splits,
+#                               default 1; if the title starts with the
+#                               current directory's name (compared on
+#                               lower-case letters/digits only), that name
+#                               ("_" -> " ") is the series and the rest the
+#                               episode title ("Diese Drombuschs-Der falsche
+#                               Weg (S04_E04)-0927145264" in Diese_Drombuschs
+#                               -> Diese_Drombuschs.S04E04.Der_falsche_Weg;
+#                               strip a trailing "-<6+ digits>" id from file
+#                               names); else "Series - Episode title" splits,
 #                               else tagline is the series unless it contains
 #                               " - " (a category). Output .out/
 #                               Series.SxxEyy[.Episode_title].mkv: ffmpeg
