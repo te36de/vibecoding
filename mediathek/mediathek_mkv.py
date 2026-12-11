@@ -2,6 +2,10 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 21
+#   - mtvdl-convert: "Folge: 728" (also "Folge.", "Folge #", "Folge -") is
+#     recognised as a running episode number like "Folge 728".
+#
 # Version 20
 #   - mtvdl-convert: a plot starting with a rerun marker before the episode
 #     number ("WH Folge 694", "Wdh. Folge 12", "Wiederholung: Folge 3") also
@@ -219,7 +223,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 20
+VERSION = 21
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2028,8 +2032,8 @@ def mtvdl_convert(files, a):
         # a plot that starts with it -> S01E0739 (four digits)
         wide = False
         if episode is None:
-            fm = re.search(r"\bFolge\s+(\d+)\b", title) or \
-                re.match(r"\s*(?:(?:WH|Wdh|Wiederholung)\b[\s.:-]*)?Folge\s+(\d+)\b",
+            fm = re.search(r"\bFolge\s*[:.#-]?\s*(\d+)\b", title) or \
+                re.match(r"\s*(?:(?:WH|Wdh|Wiederholung)\b[\s.:-]*)?Folge\s*[:.#-]?\s*(\d+)\b",
                          meta.get("plot") or "", re.I)
             if fm:
                 episode = int(fm.group(1))
@@ -2329,7 +2333,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 20)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 21)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2421,7 +2425,8 @@ if __name__ == "__main__":
 #                               -> Diese_Drombuschs.S04E04.Der_falsche_Weg;
 #                               strip a trailing "-<6+ digits>" id from file
 #                               names); else "Series - Episode title" splits,
-#                               (if still no episode: "Folge N" in the title
+#                               (if still no episode: "Folge N" (also
+#                               "Folge: N", "Folge #N") in the title
 #                               or at the start of the plot, optionally after
 #                               a rerun marker "WH", "Wdh.", "Wiederholung:"
 #                               -> S01ENNNN with
