@@ -2,6 +2,20 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 14
+#   - New command mtvdl-convert FILE.mp4 ...: converts mtv_dl downloads
+#     (with same-named .srt and .nfo if present) into
+#     .out/Series.SxxEyy[.Episode_Title].mkv (MP4 video/audio copied, SRT
+#     muxed, audio without language and the subtitle tagged deu; non UTF-8
+#     SRT read as CP1252) and a Kodi <episodedetails> .nfo (title, showtitle,
+#     season, episode, plot, year from "(YYYY)" in the plot, aired, studio,
+#     mtv_dl hash as uniqueid) plus .out/tvshow.nfo if missing. Season and
+#     episode from the .nfo title or the file name: "(k/M)", "(S01/E09)",
+#     "Staffel N"; series from "Series - Episode", else the .nfo tagline
+#     (MediathekView topic) unless it looks like a category. Only files in
+#     the current directory are accepted; existing outputs are skipped;
+#     sources are never changed; --dry-run.
+#
 # Version 13
 #   - Kodi series metadata from the series page: tvshow.nfo now gets the
 #     series synopsis (<plot>), fanart.* the series image and poster.* the
@@ -153,6 +167,9 @@ Usage:
   mediathek_mkv.py download-metadata [URL] [--force] [--dry-run]
                                                   write Kodi .nfo + image files next to
                                                   where the MKV is/will be (no video)
+  mediathek_mkv.py mtvdl-convert FILE.mp4 ... [--dry-run]
+                                                  mtv_dl download (+ same-named .srt, .nfo)
+                                                  -> .out/Series.SxxEyy.mkv + Kodi .nfo
   mediathek_mkv.py selfupdate [--yes]             compare with the version on GitHub,
                                                   offer to replace this file if newer
   mediathek_mkv.py download [URL] [opts]          download one URL; without URL read
@@ -166,7 +183,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 13
+VERSION = 14
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1840,6 +1857,162 @@ def download_one(url, a):
             pass
 
 
+# ---------------------------------------------------------------- mtvdl-convert
+MTVDL_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ _]\d{2}_\d{2}(?:_\d{2})? ")
+MTVDL_KM_RE = re.compile(r"\(\s*(\d+)\s*/\s*(\d+)\s*\)")                 # (1/6)
+MTVDL_SE_RE = re.compile(r"\(?\bS(\d{1,3})\s*/?\s*E(\d{1,4})\b\)?", re.I)  # (S01/E09)
+MTVDL_STAFFEL_RE = re.compile(r"\s*-?\s*\bStaffel\s+(\d+)\b", re.I)
+
+
+def mtvdl_title_from_filename(stem):
+    """'2024-06-06 19_40_00 Das Haus am Hang (1_6)' -> 'Das Haus am Hang (1/6)'"""
+    t = MTVDL_PREFIX_RE.sub("", stem)
+    t = re.sub(r"\((\d+)_(\d+)\)", r"(\1/\2)", t)
+    return re.sub(r"\(S(\d+)_E(\d+)\)", r"(S\1/E\2)", t)
+
+
+def mtvdl_name(title, tagline=None, season=None, episode=None):
+    """(series, season, episode, episode title) from an mtv_dl title; the
+    rules will grow with more series. tagline is MediathekView's "Thema":
+    used as series name unless it looks like a category ("A - B")."""
+    t = title or ""
+    m = MTVDL_SE_RE.search(t)
+    if m:
+        season = season or int(m.group(1))
+        episode = episode or int(m.group(2))
+        t = MTVDL_SE_RE.sub(" ", t)
+    m = MTVDL_KM_RE.search(t)
+    if m:
+        episode = episode or int(m.group(1))
+        t = MTVDL_KM_RE.sub(" ", t)
+    m = MTVDL_STAFFEL_RE.search(t)
+    if m:
+        season = season or int(m.group(1))
+        t = MTVDL_STAFFEL_RE.sub(" ", t)
+    t = re.sub(r"\s+", " ", t).strip(" -–—:|·")
+    if episode is not None and season is None:
+        season = 1
+    series, ep_title = t, ""
+    if " - " in t:
+        series, ep_title = [x.strip() for x in t.split(" - ", 1)]
+    elif tagline and " - " not in tagline and tagline.strip().lower() != t.lower():
+        series, ep_title = tagline.strip(), t
+    return series, season, episode, ep_title
+
+
+def mtvdl_nfo(path):
+    """fields of an mtv_dl (or any Kodi) .nfo"""
+    root = ET.parse(path).getroot()
+    f = {c.tag: (c.text or "").strip() for c in root}
+    uid = root.find("uniqueid")
+    f["uniqueid_type"] = uid.get("type") if uid is not None else None
+    return f
+
+
+def mtvdl_convert(files, a):
+    out_dir = Path(".out")
+    failed = 0
+    for arg in files:
+        print(f"=== {arg}", file=sys.stderr)
+        src = Path(arg)
+        if src.name != arg or os.sep in arg or (os.altsep and os.altsep in arg):
+            print(f"REJECTED: {arg}: only files in the current directory", file=sys.stderr)
+            failed += 1
+            continue
+        if not src.is_file():
+            print(f"FAILED: {arg}: no such file", file=sys.stderr)
+            failed += 1
+            continue
+        stem = src.stem
+        srt, nfo = Path(stem + ".srt"), Path(stem + ".nfo")
+        meta = {}
+        if nfo.is_file():
+            try:
+                meta = mtvdl_nfo(nfo)
+            except ET.ParseError as e:
+                print(f"warning: {nfo}: {e}", file=sys.stderr)
+        else:
+            print(f"warning: no {nfo}", file=sys.stderr)
+        if not srt.is_file():
+            print(f"warning: no {srt}", file=sys.stderr)
+            srt = None
+        title = meta.get("title") or mtvdl_title_from_filename(stem)
+        num = lambda k: int(meta[k]) if (meta.get(k) or "").isdigit() else None
+        series, season, episode, ep_title = mtvdl_name(title, meta.get("tagline"),
+                                                       num("season"), num("episode"))
+        if episode is None:            # try the file name too
+            s2, season2, episode2, ep2 = mtvdl_name(mtvdl_title_from_filename(stem), meta.get("tagline"))
+            if episode2 is not None:
+                series, season, episode, ep_title = s2, season2, episode2, ep2
+        if episode is not None:
+            out_stem = f"{file_name(series)}.S{season:02d}E{episode:02d}" + \
+                (f".{file_name(ep_title)}" if ep_title else "")
+        else:
+            print(f"warning: no season/episode found in {title!r}", file=sys.stderr)
+            out_stem = file_name(title)
+        mkv, onfo = out_dir / (out_stem + ".mkv"), out_dir / (out_stem + ".nfo")
+        ym = re.search(r"\((19\d\d|20\d\d)\)", meta.get("plot") or "") or \
+            re.search(r"\b(?:Fernsehfilm|Spielfilm|Serie|Miniserie)\b[^.\n]{0,40}?\b(19\d\d|20\d\d)\b",
+                      meta.get("plot") or "")
+        year = ym.group(1) if ym else None
+        print(f"{arg} -> {mkv}" + (f" (+{srt.name})" if srt else "") + (f", {onfo.name}" if nfo.is_file() else ""))
+        if a.dry_run:
+            continue
+        if mkv.exists():
+            print(f"skip: {mkv} already exists", file=sys.stderr)
+            continue
+        out_dir.mkdir(exist_ok=True)
+        try:
+            # audio streams without language -> deu
+            pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
+                                 "-show_entries", "stream_tags=language", "-of", "json", str(src)],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace")
+            streams = json.loads(pr.stdout or "{}").get("streams", [])
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", str(src)]
+            if srt:
+                try:
+                    srt.read_bytes().decode("utf-8")
+                except UnicodeDecodeError:
+                    cmd += ["-sub_charenc", "CP1252"]
+                cmd += ["-i", str(srt)]
+            cmd += ["-map", "0:v", "-map", "0:a"] + (["-map", "1:0"] if srt else [])
+            cmd += ["-c:v", "copy", "-c:a", "copy"] + (["-c:s", "srt"] if srt else [])
+            for i, st in enumerate(streams):
+                if (st.get("tags") or {}).get("language", "und") in ("und", ""):
+                    cmd += [f"-metadata:s:a:{i}", "language=deu"]
+            if srt:
+                cmd += ["-metadata:s:s:0", "language=deu", "-metadata:s:s:0", "title=Deutsch (SRT)"]
+            cmd += ["-metadata", f"title={title}"]
+            tmp = out_dir / ("." + out_stem + ".partial.mkv")
+            run(cmd + [str(tmp)])
+            os.replace(tmp, mkv)
+            if nfo.is_file() or episode is not None:
+                is_ep = episode is not None
+                root = ET.Element("episodedetails" if is_ep else "movie")
+                sub_el(root, "title", (ep_title or f"Folge {episode}") if is_ep else title)
+                if is_ep:
+                    sub_el(root, "showtitle", series)
+                    sub_el(root, "season", season)
+                    sub_el(root, "episode", episode)
+                sub_el(root, "plot", meta.get("plot"))
+                sub_el(root, "year", year)
+                sub_el(root, "aired" if is_ep else "premiered", (meta.get("aired") or "")[:10] or None)
+                sub_el(root, "studio", meta.get("studio"))
+                sub_el(root, "uniqueid", meta.get("uniqueid"), type=meta.get("uniqueid_type") or "mtv_dl",
+                       default="true")
+                write_xml(onfo, root)
+                if is_ep and series and not (out_dir / "tvshow.nfo").exists():
+                    t = ET.Element("tvshow")
+                    sub_el(t, "title", series)
+                    sub_el(t, "studio", meta.get("studio"))
+                    write_xml(out_dir / "tvshow.nfo", t)
+            print(f"done: {mkv}", file=sys.stderr)
+        except Exception as e:
+            print(f"FAILED: {arg}: {e}", file=sys.stderr)
+            failed += 1
+    return 1 if failed else 0
+
+
 # ---------------------------------------------------------------- selfupdate
 def selfupdate(assume_yes=False):
     """compare with the version on GitHub; after approval replace this file"""
@@ -1918,7 +2091,7 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-validate,download,download-metadata,selfupdate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-validate,download,download-metadata,mtvdl-convert,selfupdate}")
 
     def dl_opts(p):
         p.add_argument("--prefer-codec", default="hevc",
@@ -1946,6 +2119,10 @@ def main():
     p = sub.add_parser("list-validate", help="check 'list' against stored expected results")
     p.add_argument("--print-current", action="store_true",
                    help="also print current results in VALIDATE format")
+    p = sub.add_parser("mtvdl-convert", help="convert mtv_dl downloads (FILE.mp4 + .srt + .nfo) "
+                                             "into .out/Series.SxxEyy.mkv + Kodi .nfo")
+    p.add_argument("files", nargs="+", help="mtv_dl .mp4 files in the current directory")
+    p.add_argument("--dry-run", action="store_true", help="only print what would be done")
     p = sub.add_parser("selfupdate", help="update this script from GitHub (asks first)")
     p.add_argument("--yes", action="store_true", help="update without asking")
     def meta_opts(p):
@@ -1987,6 +2164,8 @@ def main():
         return 0
     if a.cmd == "list-validate":
         return list_validate(a.print_current)
+    if a.cmd == "mtvdl-convert":
+        return mtvdl_convert(a.files, a)
     if a.cmd == "selfupdate":
         return selfupdate(a.yes)
     if a.cmd == "list-title":
@@ -2016,7 +2195,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 13)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 14)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2082,6 +2261,33 @@ if __name__ == "__main__":
 #                               w=1920; ARTE og:image. Fall back to episode
 #                               images. Write if missing, with --force, or
 #                               when tvshow.nfo is ours without <plot>.
+#     mtvdl-convert FILE.mp4 ...  convert mtv_dl downloads for Kodi; reject
+#                               arguments that are not plain file names in
+#                               the current directory. Per X.mp4 use X.srt
+#                               and X.nfo if present (warn otherwise). The
+#                               mtv_dl .nfo is a <movie> (uniqueid
+#                               type=hash, title, tagline = MediathekView
+#                               topic, plot, studio, aired, country). Title
+#                               from the .nfo, else from the file name
+#                               ("2024-06-06 19_40_00 Das Haus am Hang (1_6)"
+#                               -> "Das Haus am Hang (1/6)"). Rules (expected
+#                               to grow): "(k/M)" -> episode k, "(S01/E09)"
+#                               -> S01E09, "Staffel N" -> season, season
+#                               default 1; "Series - Episode title" splits,
+#                               else tagline is the series unless it contains
+#                               " - " (a category). Output .out/
+#                               Series.SxxEyy[.Episode_title].mkv: ffmpeg
+#                               -map 0:v -map 0:a + SRT, copy, -c:s srt,
+#                               -sub_charenc CP1252 if the SRT is not UTF-8,
+#                               language=deu on the SRT and on audio streams
+#                               without language; and .out/<same>.nfo as
+#                               <episodedetails> (title = episode title or
+#                               "Folge k", showtitle, season, episode, plot,
+#                               year from "(YYYY)"/"Fernsehfilm ... YYYY" in
+#                               the plot, aired date, studio, uniqueid with
+#                               the original type), .out/tvshow.nfo if
+#                               missing. Skip existing .mkv; never touch
+#                               sources; write via a temp name; --dry-run.
 #     selfupdate [--yes]        fetch https://raw.githubusercontent.com/te36de/
 #                               vibecoding/main/mediathek/mediathek_mkv.py,
 #                               compare its VERSION with the running one,
