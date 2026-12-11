@@ -2,6 +2,15 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 19
+#   - mtvdl-convert: series with a running episode number but no season
+#     ("Folge 739" in the title, or a plot that starts with it) become
+#     S01E0739 (four digits); e.g. tagline "Ich trage einen großen Namen",
+#     title "Zwei Selbständige", plot "Folge 739" ->
+#     Ich_trage_einen_großen_Namen.S01E0739.Zwei_Selbständige.conv.mkv.
+#   - A tagline that is a category ("Fernsehfilme und Serien - Serien") is
+#     kept as <genre> in tvshow.nfo.
+#
 # Version 18
 #   - mtvdl-convert names its output Series.SxxEyy[.Title].conv.mkv / .conv.nfo
 #     so converted files are distinguishable and download, list-download and
@@ -205,7 +214,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 18
+VERSION = 19
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2010,11 +2019,23 @@ def mtvdl_convert(files, a):
                                                     dir_name=dir_name)
             if episode2 is not None:
                 series, season, episode, ep_title = s2, season2, episode2, ep2
+        # running episode number without season: "Folge 739" in the title, or
+        # a plot that starts with it -> S01E0739 (four digits)
+        wide = False
+        if episode is None:
+            fm = re.search(r"\bFolge\s+(\d+)\b", title) or \
+                re.match(r"\s*Folge\s+(\d+)\b", meta.get("plot") or "")
+            if fm:
+                episode = int(fm.group(1))
+                explicit = num("season") or MTVDL_SE_RE.search(title) or MTVDL_STAFFEL_RE.search(title)
+                season = season or 1
+                wide = not explicit
+                ep_title = episode_title(ep_title or "", series)
         if not split_dir_series(title, dir_name) and \
                 not split_dir_series(mtvdl_title_from_filename(stem), dir_name):
             print(f"note: title does not start with the directory name {dir_name!r}", file=sys.stderr)
         if episode is not None:
-            out_stem = f"{file_name(series)}.S{season:02d}E{episode:02d}" + \
+            out_stem = f"{file_name(series)}.S{season:02d}E{episode:0{4 if wide else 2}d}" + \
                 (f".{file_name(ep_title)}" if ep_title else "")
         else:
             print(f"warning: no season/episode found in {title!r}", file=sys.stderr)
@@ -2108,6 +2129,9 @@ def mtvdl_convert(files, a):
                 if is_ep and series and not (out_dir / "tvshow.nfo").exists():
                     t = ET.Element("tvshow")
                     sub_el(t, "title", series)
+                    tag = (meta.get("tagline") or "").strip()
+                    if " - " in tag:            # MediathekView topic that is a category
+                        sub_el(t, "genre", tag)
                     sub_el(t, "studio", meta.get("studio"))
                     write_xml(out_dir / "tvshow.nfo", t)
             print(f"done: {mkv}", file=sys.stderr)
@@ -2299,7 +2323,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 18)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 19)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2391,6 +2415,9 @@ if __name__ == "__main__":
 #                               -> Diese_Drombuschs.S04E04.Der_falsche_Weg;
 #                               strip a trailing "-<6+ digits>" id from file
 #                               names); else "Series - Episode title" splits,
+#                               (if still no episode: "Folge N" in the title
+#                               or at the start of the plot -> S01ENNNN with
+#                               four digits when no season is given),
 #                               else tagline is the series unless it contains
 #                               " - " (a category). Output .out/
 #                               Series.SxxEyy[.Episode_title].conv.mkv (the
@@ -2406,7 +2433,8 @@ if __name__ == "__main__":
 #                               year from "(YYYY)"/"Fernsehfilm ... YYYY" in
 #                               the plot, aired date, studio, uniqueid with
 #                               the original type), .out/tvshow.nfo if
-#                               missing. Skip existing .mkv; never touch
+#                               missing (a category tagline as <genre>).
+#                               Skip existing .mkv; never touch
 #                               sources; write via a temp name; --dry-run.
 #     selfupdate [--yes]        fetch https://raw.githubusercontent.com/te36de/
 #                               vibecoding/main/mediathek/mediathek_mkv.py,
