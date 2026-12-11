@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 20
+#   - mtvdl-convert: a plot starting with a rerun marker before the episode
+#     number ("WH Folge 694", "Wdh. Folge 12", "Wiederholung: Folge 3") also
+#     gives the running episode number.
+#
 # Version 19
 #   - mtvdl-convert: series with a running episode number but no season
 #     ("Folge 739" in the title, or a plot that starts with it) become
@@ -214,7 +219,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 19
+VERSION = 20
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2024,7 +2029,8 @@ def mtvdl_convert(files, a):
         wide = False
         if episode is None:
             fm = re.search(r"\bFolge\s+(\d+)\b", title) or \
-                re.match(r"\s*Folge\s+(\d+)\b", meta.get("plot") or "")
+                re.match(r"\s*(?:(?:WH|Wdh|Wiederholung)\b[\s.:-]*)?Folge\s+(\d+)\b",
+                         meta.get("plot") or "", re.I)
             if fm:
                 episode = int(fm.group(1))
                 explicit = num("season") or MTVDL_SE_RE.search(title) or MTVDL_STAFFEL_RE.search(title)
@@ -2323,7 +2329,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 19)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 20)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2416,7 +2422,9 @@ if __name__ == "__main__":
 #                               strip a trailing "-<6+ digits>" id from file
 #                               names); else "Series - Episode title" splits,
 #                               (if still no episode: "Folge N" in the title
-#                               or at the start of the plot -> S01ENNNN with
+#                               or at the start of the plot, optionally after
+#                               a rerun marker "WH", "Wdh.", "Wiederholung:"
+#                               -> S01ENNNN with
 #                               four digits when no season is given),
 #                               else tagline is the series unless it contains
 #                               " - " (a category). Output .out/
