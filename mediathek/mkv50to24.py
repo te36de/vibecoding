@@ -2,6 +2,13 @@
 # ============================================================================
 # mkv50to24.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 2
+#   - "mkv50to24.py selfupdate [--yes]" works like in mediathek_mkv.py (the
+#     word was taken as an input file name: KeyError traceback); the option
+#     form --selfupdate still works.
+#   - Clear error message (no traceback) if the input file does not exist or
+#     ffprobe cannot read it.
+#
 # Version 1
 #   - First version in the vibecoding repository. Converts 50fps video that
 #     is really 25p with doubled frames (24fps film/series with PAL speed-up)
@@ -70,7 +77,7 @@ import sys
 import tempfile
 import time
 
-VERSION = 1
+VERSION = 2
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mkv50to24.py"
 FFMPEG_RELEASES = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases"
 MIN_FFMPEG = (9, 1)
@@ -109,7 +116,16 @@ def out(cmd, **kw):
 
 
 def probe(path):
-    j = json.loads(out([FP, "-v", "error", "-show_streams", "-show_format", "-of", "json", path]))
+    if not os.path.isfile(path):
+        sys.exit(f"error: {path}: no such file")
+    r = subprocess.run([FP, "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
+                       capture_output=True, text=True, errors="replace")
+    try:
+        j = json.loads(r.stdout or "{}")
+    except ValueError:
+        j = {}
+    if "streams" not in j:
+        sys.exit(f"error: ffprobe cannot read {path}: " + (r.stderr.strip().splitlines() or ["?"])[-1])
     return j["streams"], j.get("format", {})
 
 
@@ -633,16 +649,19 @@ def main():
     ap.add_argument("--vmaf-only", action="store_true", help="only VMAF-compare an existing output")
     ap.add_argument("--vmaf-subsample", type=int, default=5,
                     help="score every N-th frame (default 5; 1 = all, slower)")
-    ap.add_argument("--selfupdate", action="store_true", help="update this script from GitHub (asks first)")
+    ap.add_argument("--selfupdate", action="store_true",
+                    help="update this script from GitHub (asks first); also: mkv50to24.py selfupdate")
     ap.add_argument("--yes", action="store_true", help="with --selfupdate: do not ask")
     ap.add_argument("--version", action="version", version=f"mkv50to24.py version {VERSION}")
     args = ap.parse_args()
 
-    if args.selfupdate:
+    if args.selfupdate or args.input == "selfupdate":   # also as a command word, like mediathek_mkv.py
         return selfupdate(args.yes)
     if not args.input:
         ap.print_help()
         return 2
+    if not os.path.isfile(args.input):
+        sys.exit(f"error: {args.input}: no such file")
 
     mkvmerge = find_tools(args)
     check_ffmpeg(FF, "ffmpeg", args.ok, args.encoder == "amf")
@@ -795,7 +814,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 1)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 2)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -829,7 +848,8 @@ if __name__ == "__main__":
 #     input vs output duration (from the video frame count / 24) with the
 #     expected ratio 25/24.
 #   - Never overwrite the input. -n/--dry-run prints the analysis and the
-#     exact ffmpeg/mkvmerge commands.
+#     exact ffmpeg/mkvmerge commands. A missing or unreadable input file
+#     gives a one-line error, not a traceback.
 #
 # Prompt 2 (video encoders):
 #   --encoder x265 (default): libx265, --crf 25, --preset slow, no VBV cap by
@@ -911,7 +931,8 @@ if __name__ == "__main__":
 # Prompt 6:
 #   Add a changelog comment at the top (numeric versions, VERSION constant)
 #   and this prompt list at the end, and keep both updated with every new
-#   version. Add --selfupdate [--yes] and --version: fetch
+#   version. Add "selfupdate [--yes]" (as command word in place of the
+#   input file, and as option --selfupdate) and --version: fetch
 #   https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/
 #   mkv50to24.py (plain raw URL, no GitHub API), compare VERSION, show the
 #   changelog entries of newer versions, check that the file compiles, ask
