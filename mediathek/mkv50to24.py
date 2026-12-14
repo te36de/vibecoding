@@ -2,6 +2,14 @@
 # ============================================================================
 # mkv50to24.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 4
+#   - convert: new default --encoder auto: on Windows and in WSL the AMD GPU
+#     encoder (hevc_amf through the Windows ffmpeg.exe) is used if it is
+#     there, recent enough and passes a 3-frame test encode at the source's
+#     size and format; otherwise, and on native Linux, x265. The decision
+#     and its reason are printed; --encoder x265 forces the CPU encoder.
+#     (AMF is ~35x faster, but needs ~35% more size for the same quality.)
+#
 # Version 3
 #   - The first parameter is now always a command:
 #       convert     the conversion (what the script did so far)
@@ -54,8 +62,9 @@ mkv50to24.py - convert 50fps video that is really 25p with doubled frames
   video     drop every 2nd frame (framestep=2, original timestamps kept),
             stretch time by 25/24, re-encode at 24 fps (colour/HDR
             signalling taken over from the source) with
-              --encoder x265   (default) libx265, CRF 25, preset slow,
-                               no VBV cap
+              --encoder auto   (default) amf if usable (Windows/WSL with
+                               an AMD GPU), else x265
+              --encoder x265   libx265, CRF 25, preset slow, no VBV cap
               --encoder amf    AMD GPU, hevc_amf - for Windows, natively
                                or from WSL2 (uses the Windows ffmpeg.exe)
               --encoder vaapi  AMD/Intel GPU via VA-API - for native Linux
@@ -115,7 +124,7 @@ try:
 except ImportError:
     np = None
 
-VERSION = 3
+VERSION = 4
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mkv50to24.py"
 FFMPEG_RELEASES = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases"
 MIN_FFMPEG = (9, 1)
@@ -823,13 +832,41 @@ def selfupdate(assume_yes=False):
 
 # ---------------------------------------------------------------- main
 
+def auto_encoder(args, v, ten):
+    """--encoder auto: AMD hevc_amf on Windows/WSL if it really works, else x265."""
+    if not (IS_WIN or IS_WSL):
+        return "x265", "native Linux (use --encoder vaapi explicitly for the GPU)"
+    ffwin = FF if IS_WIN else find_ffwin(args.ffwin)
+    if not ffwin:
+        return "x265", "no Windows ffmpeg.exe found"
+    cwd = None
+    if IS_WSL:
+        ensure_interop()
+        cwd = "/mnt/c" if os.path.isdir("/mnt/c") else None
+    ver = ffmpeg_version(ffwin)
+    if ver != "dev" and (ver is None or ver < MIN_FFMPEG) and not args.ok:
+        return "x265", (f"Windows ffmpeg {ffwin} is older than {MIN_FFMPEG[0]}.{MIN_FFMPEG[1]} "
+                        f"(--ok accepts it)")
+    if "hevc_amf" not in out([ffwin, "-hide_banner", "-encoders"], cwd=cwd):
+        return "x265", f"{ffwin} has no hevc_amf"
+    fmt = "p010le" if ten else "nv12"
+    r = subprocess.run([ffwin, "-hide_banner", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                        f"testsrc2=s={v['width']}x{v['height']}:r=24:d=1,format={fmt}", "-frames:v", "3",
+                        "-c:v", "hevc_amf", "-rc", "cqp", "-qp_i", "25", "-qp_p", "27",
+                        "-pix_fmt", fmt, "-f", "null", "-"],
+                       capture_output=True, text=True, errors="replace", cwd=cwd)
+    if r.returncode:
+        return "x265", "hevc_amf test encode failed (no usable AMD GPU)"
+    return "amf", f"AMD hevc_amf works via {ffwin}"
+
+
 def out_tag(args):
     if args.encoder == "amf":
         return {"vbr": f"amfvbr{args.amf_bitrate}", "qvbr": f"amfqvbr{args.amf_q}"}.get(
             args.amf_rc, f"amfq{args.amf_q}")
     if args.encoder == "vaapi":
         return f"vaapiq{args.vaapi_q}"
-    return f"x265crf{args.crf}"
+    return f"x265crf{args.crf}"          # also for "auto" before it is resolved
 
 
 COMMANDS = ("convert", "pitchcheck", "vmafcheck", "selfupdate")
@@ -878,6 +915,7 @@ def main():
         epilog="Audio: --stretch keeps the pitch (broadcaster pitch-corrected the 25p audio), "
                "--no-stretch resamples and lowers the pitch to the original (uncorrected "
                "speed-up); without either, convert runs pitchcheck on audio track 0 first. "
+               "Encoder: default auto = AMD GPU (amf) when usable on Windows/WSL, else x265. "
                "GPU encoders: --encoder amf for an AMD GPU on Windows (natively, or from WSL2 "
                "through the Windows ffmpeg.exe); --encoder vaapi for an AMD/Intel GPU on native "
                f"Linux. Needs ffmpeg >= {MIN_FFMPEG[0]}.{MIN_FFMPEG[1]} ({FFMPEG_RELEASES}, "
@@ -897,8 +935,9 @@ def main():
     ap.add_argument("--stretch-method", choices=["auto", "r3", "r2", "atempo"], default="auto",
                     help="method for --stretch: auto = rubberband R3 if available, else atempo")
     ap.add_argument("--track", type=int, default=0, help="pitchcheck: audio track (default 0)")
-    ap.add_argument("--encoder", choices=["x265", "amf", "vaapi"], default="x265",
-                    help="x265 (default), amf (AMD GPU, Windows/WSL), vaapi (AMD/Intel GPU, native Linux)")
+    ap.add_argument("--encoder", choices=["auto", "x265", "amf", "vaapi"], default="auto",
+                    help="auto (default: amf if usable on Windows/WSL, else x265), x265, "
+                         "amf (AMD GPU, Windows/WSL), vaapi (AMD/Intel GPU, native Linux)")
     ap.add_argument("--crf", default="25", help="x265 CRF (default 25)")
     ap.add_argument("--preset", default="slow", help="x265 preset (default slow)")
     ap.add_argument("--maxrate", type=int, default=0, help="x265 VBV max rate kbit/s (default 0 = no cap)")
@@ -979,6 +1018,13 @@ def main():
     filters = out([FF, "-hide_banner", "-filters"])
     encoders = {l.split()[1] for l in out([FF, "-hide_banner", "-encoders"]).splitlines()
                 if len(l.split()) > 1 and l.startswith(" ")}
+    ten = "10" in v.get("pix_fmt", "") or "12" in v.get("pix_fmt", "")
+    if args.encoder == "auto":
+        args.encoder, why = auto_encoder(args, v, ten)
+        print(f"encoder: auto -> {args.encoder} ({why})")
+        if not args.output:
+            dst = os.path.splitext(args.input)[0] + f".24p.{out_tag(args)}.mkv"
+            vtmp, atmp = dst + ".tmp-v.mkv", dst + ".tmp-a.mkv"
     if args.encoder == "x265" and "libx265" not in encoders:
         guidance(f"error: {FF} has no libx265 encoder.")
         sys.exit(2)
@@ -987,7 +1033,6 @@ def main():
         tempo_name = f"tempo 0.96 via {tempo_name}, pitch kept (--stretch)"
     else:
         tempo, tempo_name = None, "resampling x24/25, pitch down to the original (--no-stretch)"
-    ten = "10" in v.get("pix_fmt", "") or "12" in v.get("pix_fmt", "")
     pix = "yuv420p10le" if ten else "yuv420p"
 
     print(f"{args.input}: {v['codec_name']} {v['width']}x{v['height']} {v.get('pix_fmt')} {fps:g} fps, "
@@ -1109,7 +1154,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 3)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 4)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1158,7 +1203,13 @@ if __name__ == "__main__":
 #     gives a one-line error, not a traceback.
 #
 # Prompt 2 (video encoders):
-#   --encoder x265 (default): libx265, --crf 25, --preset slow, no VBV cap by
+#   --encoder auto (default for convert): on Windows or in WSL use amf if a
+#   Windows ffmpeg.exe is found, is >= 9.1 (or --ok), lists hevc_amf and a
+#   3-frame testsrc2 encode at the source's size/format with CQP 25/27
+#   works; otherwise (and always on native Linux) x265. Print
+#   "encoder: auto -> <enc> (<reason>)" and name the output after the
+#   encoder actually used.
+#   --encoder x265: libx265, --crf 25, --preset slow, no VBV cap by
 #   default (--maxrate/--bufsize optional: a broadcaster's streaming cap like
 #   4.5 Mbit/s starves hard scenes when re-encoding), keyint 96, min-keyint
 #   24, open-gop 0, 10-bit output for 10-bit sources, colour primaries /
