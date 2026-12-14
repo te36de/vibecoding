@@ -2,6 +2,14 @@
 # ============================================================================
 # mkv50to24.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 8
+#   - convert --vmaf (in-run): the encoder now also writes the HEVC
+#     parameter sets (VPS/SPS/PPS) into the stream at every keyframe
+#     (hevc_amf -header_insertion_mode idr, x265 repeat-headers=1), so the
+#     loopback decoder that feeds VMAF can decode it ("VPS 0 does not exist":
+#     for MKV the encoders otherwise put them only into the file header,
+#     which the loopback decoder does not get).
+#
 # Version 7
 #   - Fix convert --vmaf with in-run measurement (version 6): the VMAF
 #     filter graph's output was unlabelled, so ffmpeg attached it to the
@@ -149,7 +157,7 @@ try:
 except ImportError:
     np = None
 
-VERSION = 7
+VERSION = 8
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mkv50to24.py"
 FFMPEG_RELEASES = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases"
 MIN_FFMPEG = (9, 1)
@@ -553,6 +561,8 @@ def pitch_check(path, track=0, segments=24, seglen=15, start=-1, length=0, verbo
 
 def x265_params(v, args):
     p = ["log-level=warning", f"crf={args.crf}", f"keyint={4 * 24}", "min-keyint=24", "open-gop=0"]
+    if getattr(args, "vmaf", False):
+        p.append("repeat-headers=1")        # in-band VPS/SPS/PPS for the in-run VMAF decoder
     if args.maxrate:
         p += [f"vbv-maxrate={args.maxrate}", f"vbv-bufsize={args.bufsize or 2 * args.maxrate}"]
     if v.get("color_primaries") in PRIM:
@@ -660,6 +670,8 @@ def amf_args(v, args, ten, ffwin, cwd):
         rcv = [["-c:v", "hevc_amf", "-rc", "cqp", "-qp_i", str(max(0, q - 2)), "-qp_p", str(q)]]
         desc = f"CQP I/P {max(0, q - 2)}/{q}"
     core = ["-g", "96"]
+    if getattr(args, "vmaf", False) and "-header_insertion_mode" in hlp:
+        core += ["-header_insertion_mode", "idr"]   # in-band VPS/SPS/PPS for the in-run VMAF decoder
     core += ["-profile:v", "main10", "-pix_fmt", "p010le"] if ten else ["-pix_fmt", "nv12"]
     core += color_opts(v)
     optional = []                                 # least important last
@@ -1463,7 +1475,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 7)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 8)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1590,7 +1602,10 @@ if __name__ == "__main__":
 #   an unlabelled complex-graph output would be attached to the first
 #   output file, the video encode) with a writable temp dir as cwd (for the
 #   Windows program its %TEMP%) and absolute input/output paths; otherwise
-#   measure in a separate run afterwards.
+#   measure in a separate run afterwards. For that in-run decoder the encoder
+#   must repeat VPS/SPS/PPS in the stream (hevc_amf -header_insertion_mode
+#   idr, x265 repeat-headers=1), because with MKV output they otherwise only
+#   go into the file header ("VPS 0 does not exist").
 #   Every VMAF result gets an assessment and a suggestion: references
 #   (streaming industry): 95 ~ indistinguishable from the source, 93 ~
 #   "good enough", < 2 points not visible, ~6 points just noticeable.
