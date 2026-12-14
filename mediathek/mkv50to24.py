@@ -2,6 +2,12 @@
 # ============================================================================
 # mkv50to24.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 7
+#   - Fix convert --vmaf with in-run measurement (version 6): the VMAF
+#     filter graph's output was unlabelled, so ffmpeg attached it to the
+#     video encode ("Simple and complex filtering cannot be used together");
+#     it is now labelled and mapped explicitly to the null output.
+#
 # Version 6
 #   - GPU QP default by resolution: 22 for Full HD and smaller sources, 27
 #     for 4K (--amf-q / --vaapi-q). Measured on a grainy 1080p film: QP 27
@@ -143,7 +149,7 @@ try:
 except ImportError:
     np = None
 
-VERSION = 6
+VERSION = 7
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mkv50to24.py"
 FFMPEG_RELEASES = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases"
 MIN_FFMPEG = (9, 1)
@@ -887,7 +893,8 @@ def inline_vmaf_args(width, vidx, subsample, threads):
     return ["-dec", "0:0", "-filter_complex",
             f"[0:{vidx}]framestep=2,settb=1/24,setpts=N[r];[dec:0]settb=1/24,setpts=N[d];"
             f"[d][r]libvmaf=model=version={model}:n_threads={threads}:n_subsample={subsample}"
-            f":shortest=1:log_fmt=json:log_path=vmaf.json", "-f", "null", "-"], model
+            f":shortest=1:log_fmt=json:log_path=vmaf.json[vmaf]",
+            "-map", "[vmaf]", "-f", "null", "-"], model       # labelled: unlabelled outputs go to output 0
 
 
 # ---------------------------------------------------------------- selfupdate
@@ -1456,7 +1463,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 6)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 7)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1579,7 +1586,9 @@ if __name__ == "__main__":
 #   (for AMF the Windows ffmpeg.exe) is >= 7.1 and has libvmaf: append to
 #   the encode command "-dec 0:0 -filter_complex [0:<v>]framestep=2,
 #   settb=1/24,setpts=N[r];[dec:0]settb=1/24,setpts=N[d];[d][r]libvmaf=...
-#   log_path=vmaf.json -f null -" with a writable temp dir as cwd (for the
+#   log_path=vmaf.json[vmaf] -map [vmaf] -f null -" (the label matters:
+#   an unlabelled complex-graph output would be attached to the first
+#   output file, the video encode) with a writable temp dir as cwd (for the
 #   Windows program its %TEMP%) and absolute input/output paths; otherwise
 #   measure in a separate run afterwards.
 #   Every VMAF result gets an assessment and a suggestion: references
