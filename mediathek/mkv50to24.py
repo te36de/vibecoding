@@ -2,6 +2,23 @@
 # ============================================================================
 # mkv50to24.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 3
+#   - The first parameter is now always a command:
+#       convert     the conversion (what the script did so far)
+#       pitchcheck  is the audio pitch-corrected? (A440 tuning of the music,
+#                   from pitchcheck.py, now built in; --track N)
+#       vmafcheck   VMAF of existing outputs (replaces --vmaf-only); without
+#                   -o it measures every <input>.24p.*.mkv
+#       selfupdate  update from GitHub
+#   - Audio: --stretch = slow down with pitch preserved (R3, else atempo;
+#     method with --stretch-method), --no-stretch = plain resampling, which
+#     lowers the pitch back to the original (for an uncorrected speed-up;
+#     artifact-free). Without either, convert first runs pitchcheck on audio
+#     track 0 and uses its result for all tracks; if the result is unclear,
+#     convert stops and asks for --stretch or --no-stretch.
+#   - mkvmerge's chapter option only when the source has chapters (otherwise
+#     a note instead of mkvmerge's confusing "track ID -2" warning).
+#
 # Version 2
 #   - "mkv50to24.py selfupdate [--yes]" works like in mediathek_mkv.py (the
 #     word was taken as an input file name: KeyError traceback); the option
@@ -42,7 +59,9 @@ mkv50to24.py - convert 50fps video that is really 25p with doubled frames
               --encoder amf    AMD GPU, hevc_amf - for Windows, natively
                                or from WSL2 (uses the Windows ffmpeg.exe)
               --encoder vaapi  AMD/Intel GPU via VA-API - for native Linux
-  audio     every track stretched by 25/24 with pitch preserved, by default
+  audio     every track slowed down by 24/25: either (--no-stretch) by plain
+            resampling, which also lowers the pitch to the original, or
+            (--stretch) with pitch preserved, by default
             with Rubber Band's R3 ("finer") engine through ffmpeg's
             rubberband filter (the R3 flag is passed in the filter's
             'channels' bitmask; R2, the filter default, crackles on
@@ -52,14 +71,25 @@ mkv50to24.py - convert 50fps video that is really 25p with doubled frames
   chapters  stretched by mkvmerge; attachments and tags kept
   quality   --vmaf: compare the output with the original's kept frames by
             VMAF (4K model for >= 2560 px) -> <output>.vmaf.json + summary.
-            --vmaf-only: only that, for an existing output.
+            Command vmafcheck: only that, for existing outputs.
 
 Output: <input>.24p.x265crf25.mkv / .24p.amfq27.mkv / .24p.amfvbr<kbit>.mkv /
 .24p.vaapiq27.mkv (never overwrites the input; -o sets a name).
 
+Commands (always the first parameter):
+  mkv50to24.py convert ep.mkv [options]     the conversion
+  mkv50to24.py pitchcheck ep.mkv [--track N]  was the audio pitch-corrected?
+  mkv50to24.py vmafcheck ep.mkv [-o out.mkv]  VMAF of existing outputs
+  mkv50to24.py selfupdate [--yes]
+
+Audio pitch: --stretch slows down with pitch preserved (broadcaster
+pitch-corrected the 25p audio), --no-stretch resamples, lowering the pitch
+back to the original (uncorrected speed-up). Without either, convert runs
+pitchcheck on audio track 0 first and stops if the result is unclear.
+
 Test clips (subtitles/chapters left out), e.g. the same 3 minutes:
-  mkv50to24.py ep.mkv --start 900 --duration 180 --vmaf
-  mkv50to24.py ep.mkv --start 900 --duration 180 --vmaf --encoder amf
+  mkv50to24.py convert ep.mkv --start 900 --duration 180 --vmaf
+  mkv50to24.py convert ep.mkv --start 900 --duration 180 --vmaf --encoder amf
 
 Needs ffmpeg/ffprobe >= 9.1 (looked for in /usr/local/ffmpeg/bin, then PATH)
 and mkvmerge (MKVToolNix); Python standard library only.
@@ -67,8 +97,11 @@ Keeps the even frames (0, 2, 4, ...); for material with a constant doubling
 phase that gives the same pictures whichever frame of a pair is kept.
 """
 import argparse
+import array
+import cmath
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -77,7 +110,12 @@ import sys
 import tempfile
 import time
 
-VERSION = 2
+try:
+    import numpy as np          # optional, only for a faster FFT in pitchcheck
+except ImportError:
+    np = None
+
+VERSION = 3
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mkv50to24.py"
 FFMPEG_RELEASES = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases"
 MIN_FFMPEG = (9, 1)
@@ -113,6 +151,11 @@ VF_24P = "framestep=2,setpts=PTS*25/24,fps=24"
 
 def out(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kw).stdout
+
+
+def has_chapters(path):
+    j = json.loads(out([FP, "-v", "error", "-show_chapters", "-of", "json", path]) or "{}")
+    return bool(j.get("chapters"))
 
 
 def probe(path):
@@ -210,7 +253,7 @@ def find_tools(args):
             if os.path.isfile(c):
                 mkvmerge = c
                 break
-    if not mkvmerge and not (args.vmaf_only or args.dry_run):
+    if not mkvmerge and args.command == "convert" and not args.dry_run:
         guidance("error: mkvmerge (MKVToolNix) not found.", args.encoder == "amf")
         sys.exit(2)
     return mkvmerge
@@ -246,7 +289,12 @@ def measured_bitrate(path, s, secs=600):
 
 
 def audio_args(i, s, encoders, tempo_filter, path):
+    """tempo_filter None = --no-stretch: resample, playback rate x24/25, pitch down."""
     codec = s.get("codec_name", "?")
+    if tempo_filter is None:
+        sr = int(s.get("sample_rate") or 48000)
+        tempo_filter = (f"asetrate={sr * 24 // 25},aresample={sr}" if sr * 24 % 25 == 0
+                        else f"asetrate={sr}*24/25,aresample={sr}")
     enc, per_ch, extra = AUDIO.get(codec, FALLBACK)
     if enc not in encoders:
         enc, per_ch, extra = FALLBACK
@@ -288,6 +336,183 @@ def stretch_filter(mode, filters):
     if mode == "r2" and have_rb:
         return "rubberband=tempo=0.96:pitchq=quality:channels=together", "rubberband R2"
     return "atempo=0.96", "atempo"
+
+
+# ---------------------------------------------------------------- pitchcheck
+#
+# Film/series music is practically always tuned to the A = 440 Hz semitone grid
+# (orchestras sometimes 442-443 Hz = +8..+12 cents). An uncorrected speed-up by
+# 25/24 moves every note +70.7 cents off that grid (equivalently -29.3). Find the
+# sustained tones (spectral peaks stable over consecutive windows) in stretches
+# spread over the track, measure their deviation from the nearest A440 semitone
+# and look at the dominant deviation.
+
+P_RATE = 11025          # analysis sample rate (Nyquist 5.5 kHz)
+P_N = 8192              # FFT size: 0.74 s, 1.35 Hz bins
+P_HOP = P_N // 2
+P_FMIN, P_FMAX = 110.0, 1800.0
+SPEEDUP_CENTS = 1200 * math.log2(25 / 24)      # +70.67
+_tw = {}
+
+
+def fft(x):
+    """iterative radix-2 FFT of a list of floats (len power of 2), returns complex list."""
+    n = len(x)
+    if n not in _tw:
+        _tw[n] = [cmath.exp(-2j * math.pi * k / n) for k in range(n // 2)]
+        bits = n.bit_length() - 1
+        _tw[(n, "rev")] = [int(f"{i:0{bits}b}"[::-1], 2) for i in range(n)]
+    tw, rev = _tw[n], _tw[(n, "rev")]
+    a = [complex(x[r]) for r in rev]
+    size = 2
+    while size <= n:
+        half, step = size // 2, n // size
+        for start in range(0, n, size):
+            k = 0
+            for j in range(start, start + half):
+                t = tw[k] * a[j + half]
+                a[j + half] = a[j] - t
+                a[j] = a[j] + t
+                k += step
+        size *= 2
+    return a
+
+
+def magnitude(frame, win):
+    if np is not None:
+        return list(np.abs(np.fft.rfft(np.asarray(frame) * win)))
+    spec = fft([s * w for s, w in zip(frame, win)])
+    return [abs(c) for c in spec[: len(frame) // 2 + 1]]
+
+
+def p_decode(path, track, start, length):
+    cmd = [FF, "-v", "error", "-nostdin", "-ss", str(start), "-t", str(length), "-i", path,
+           "-map", f"0:a:{track}", "-ac", "1", "-ar", str(P_RATE), "-f", "s16le", "-"]
+    raw = subprocess.run(cmd, capture_output=True).stdout
+    a = array.array("h")
+    a.frombytes(raw[: len(raw) // 2 * 2])
+    return [v / 32768.0 for v in a]
+
+
+def p_peaks(mag):
+    """(freq, strength) of clear local spectral peaks in [P_FMIN, P_FMAX]."""
+    lo, hi = int(P_FMIN * P_N / P_RATE), int(P_FMAX * P_N / P_RATE)
+    seg = sorted(mag[lo:hi])
+    floor = seg[len(seg) // 2] if seg else 0           # median = noise floor
+    top = seg[-1] if seg else 0
+    res = []
+    if top <= 0 or top < 8 * floor:
+        return res
+    for k in range(lo + 1, hi - 1):
+        m = mag[k]
+        if m > mag[k - 1] and m >= mag[k + 1] and m > 0.08 * top and m > 6 * floor:
+            a, b, c = (math.log(mag[k - 1] + 1e-12), math.log(m), math.log(mag[k + 1] + 1e-12))
+            den = a - 2 * b + c
+            q = 0.5 * (a - c) / den if den else 0.0      # parabolic interpolation
+            res.append(((k + q) * P_RATE / P_N, m / floor))
+    return res
+
+
+def cents_dev(f):
+    """deviation of f from the nearest A440 semitone, in cents [-50, 50)."""
+    return (1200 * math.log2(f / 440.0) + 50) % 100 - 50
+
+
+def p_analyze(samples, tonal, spectrum_sum):
+    win = [0.5 - 0.5 * math.cos(2 * math.pi * i / (P_N - 1)) for i in range(P_N)]
+    prev = []
+    for st in range(0, len(samples) - P_N, P_HOP):
+        mag = magnitude(samples[st:st + P_N], win)
+        for k in range(min(len(mag), len(spectrum_sum))):
+            spectrum_sum[k] += mag[k]
+        pk = p_peaks(mag)
+        for f, w in pk:              # sustained: also present (within 8 cents) in the previous window
+            if any(abs(1200 * math.log2(f / g)) < 8 for g, _ in prev):
+                tonal.append((cents_dev(f), math.log(w), f))
+        prev = pk
+
+
+def circular(devs):
+    """weighted circular mean (cents) and concentration R (0..1) of deviations mod 100."""
+    sx = sy = sw = 0.0
+    for d, w, _ in devs:
+        a = 2 * math.pi * d / 100
+        sx += w * math.cos(a)
+        sy += w * math.sin(a)
+        sw += w
+    if not sw:
+        return 0.0, 0.0
+    return math.atan2(sy, sx) * 100 / (2 * math.pi), math.hypot(sx, sy) / sw
+
+
+def wrap(c):
+    return (c + 50) % 100 - 50
+
+
+def pitch_check(path, track=0, segments=24, seglen=15, start=-1, length=0, verbose=True):
+    """returns 'corrected', 'uncorrected' or 'unclear' (+ mean cents, concentration)."""
+    streams, fmt = probe(path)
+    auds = [x for x in streams if x["codec_type"] == "audio"]
+    if track >= len(auds):
+        sys.exit(f"error: {path} has only {len(auds)} audio track(s)")
+    a = auds[track]
+    dur = float(fmt.get("duration", 0))
+    print(f"pitchcheck: audio track {track}: {a.get('codec_name')} {a.get('channels')}ch "
+          f"{a.get('sample_rate')} Hz {a.get('tags', {}).get('title', '')} "
+          f"[{a.get('tags', {}).get('language', '')}]"
+          + ("" if np is not None else "  (pure-Python FFT, a bit slower)"))
+    spans = [(start, length or seglen)] if start >= 0 else \
+            [(dur * (i + 0.5) / segments, seglen) for i in range(segments)]
+    tonal, spec, per_seg = [], [0.0] * (P_N // 2 + 1), []
+    for i, (st, ln) in enumerate(spans):
+        before = len(tonal)
+        p_analyze(p_decode(path, track, st, ln), tonal, spec)
+        m, r = circular(tonal[before:])
+        per_seg.append((st, len(tonal) - before, m, r))
+        print(f"\r  analyzing {i + 1}/{len(spans)} ...", end="", flush=True)
+    print()
+    if len(tonal) < 50:
+        print("  too few sustained tones found (little music?)")
+        return "unclear", 0.0, 0.0
+    mean, R = circular(tonal)
+    if verbose:
+        hist = [0.0] * 10
+        for d, w, _ in tonal:
+            hist[int((d + 50) // 10) % 10] += w
+        mx = max(hist)
+        print(f"\nsustained tones: {len(tonal)}; deviation from the A440 grid (cents, weighted):")
+        for i, h in enumerate(hist):
+            lo = -50 + 10 * i
+            mark = (" <- uncorrected speed-up (-29)" if lo <= -29.3 < lo + 10 else
+                    " <- A440 (0)" if lo <= 0 < lo + 10 else
+                    " <- A442/443 (+8..+12)" if lo == 10 else "")
+            print(f"  {lo:+4d}..{lo + 10:+4d}  {'#' * int(50 * h / mx):50s}{mark}")
+        strong = [x for x in per_seg if x[1] >= 30 and x[3] >= 0.15]
+        if strong:
+            print("  per stretch (clear tuning only): " +
+                  ", ".join(f"{int(st // 60)}:{int(st % 60):02d} {m:+.0f}" for st, _, m, _ in strong))
+    if R < 0.08:
+        res, text = "unclear", "no consistent tuning found (too little music, or not on an A440 grid)"
+    elif -12 <= mean <= 20:
+        res, text = "corrected", "ORIGINAL PITCH - pitch-corrected (or never sped up): use --stretch"
+    elif -42 <= mean <= -17:
+        res, text = ("uncorrected", f"UNCORRECTED SPEED-UP - pitch ~{SPEEDUP_CENTS:.0f} cents (4%) too high: "
+                                    "use --no-stretch (resampling restores the original pitch)")
+    else:
+        res, text = "unclear", f"dominant deviation {mean:+.0f} cents fits neither case"
+    print(f"pitchcheck: dominant deviation {mean:+.1f} cents, concentration {R:.2f} "
+          f"(>0.15 = clear) -> {text}")
+    if verbose:
+        print(f"  (after plain resampling to 24p the music would sit at {wrap(mean - SPEEDUP_CENTS):+.0f} cents)")
+        bin_hz = P_RATE / P_N
+
+        def level(f):
+            k = round(f / bin_hz)
+            return spec[k] / (sorted(spec[k - 15:k + 16])[15] + 1e-12)
+        found = [f"{f:g} Hz ({x:.0f}x)" for f, x in ((f, level(f)) for f in (50.0, 52.08, 60.0, 62.5)) if x > 4]
+        print("  mains hum: " + (", ".join(found) + "  (60->62.5 / 50->52.1 Hz would mean an "
+                                                     "uncorrected speed-up)" if found else "none found"))
+    return res, mean, R
 
 
 # ---------------------------------------------------------------- video encoders
@@ -529,12 +754,13 @@ def vmaf_eval(orig, dst, width, duration, subsample, threads, start=0):
     v = sorted(x for x, _ in fr)
     k = max(1, len(v) // 100)
     mean = j.get("pooled_metrics", {}).get("vmaf", {}).get("mean", sum(v) / len(v))
+    st = {"mean": mean, "min": v[0], "low1": sum(v[:k]) / k, "p5": v[len(v) // 20]}
     print(f"VMAF ({len(v)} frames, {(time.time() - t0) / 60:.1f} min): mean {mean:.2f}  min {v[0]:.2f}  "
-          f"1%low {sum(v[:k]) / k:.2f}  5% {v[len(v) // 20]:.2f}")
+          f"1%low {st['low1']:.2f}  5% {st['p5']:.2f}")
     worst = sorted(fr)[:5]
     print("  worst frames (output time): " + ", ".join(
         f"{x:.1f}@{int(n / 24 // 60)}:{n / 24 % 60:04.1f}" for x, n in worst))
-    return mean
+    return st
 
 
 # ---------------------------------------------------------------- selfupdate
@@ -606,23 +832,71 @@ def out_tag(args):
     return f"x265crf{args.crf}"
 
 
+COMMANDS = ("convert", "pitchcheck", "vmafcheck", "selfupdate")
+
+
+def vmafcheck(args, dst_default):
+    """VMAF of -o, or of every existing <input>.24p.*.mkv."""
+    if args.output:
+        outs = [args.output]
+    else:
+        stem = os.path.splitext(args.input)[0]
+        outs = sorted(f for f in glob.glob(glob.escape(stem) + ".24p.*.mkv")
+                      if ".tmp-" not in f)
+    if not outs:
+        sys.exit(f"error: no output found ({dst_default} or other {os.path.splitext(args.input)[0]}"
+                 f".24p.*.mkv); give it with -o")
+    st, _ = probe(args.input)
+    w = next(x["width"] for x in st if x["codec_type"] == "video")
+    res = []
+    for o in outs:
+        print(f"\n=== {o}")
+        r = vmaf_eval(args.input, o, w, args.duration, args.vmaf_subsample, os.cpu_count() or 4, args.start)
+        if r is None:
+            return 1
+        res.append((o, os.path.getsize(o), r))
+    if len(res) > 1:
+        print(f"\n{'output':60s} {'MB':>7s} {'mean':>6s} {'min':>6s} {'1%low':>6s} {'5%':>6s}")
+        for o, size, r in res:
+            print(f"{os.path.basename(o)[-60:]:60s} {size / 1e6:7.0f} {r['mean']:6.2f} {r['min']:6.2f} "
+                  f"{r['low1']:6.2f} {r['p5']:6.2f}")
+    return 0
+
+
 def main():
     global FF, FP
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(line_buffering=True, errors="backslashreplace")
+    # the first parameter must be a command; help old-style calls along
+    first = next((x for x in sys.argv[1:] if not x.startswith("-")), None)
+    if first and first not in COMMANDS and os.path.exists(first):
+        sys.exit(f"error: the first parameter must be a command ({', '.join(COMMANDS)}), e.g.\n"
+                 f"  {os.path.basename(sys.argv[0])} convert {first}")
     ap = argparse.ArgumentParser(
-        description="50fps (25p doubled) -> 24p at original speed, pitch-corrected audio, "
-                    "stretched subtitles/chapters.",
-        epilog="GPU encoders: --encoder amf for an AMD GPU on Windows (natively, or from WSL2 "
+        description="50fps (25p doubled) -> 24p at original speed: commands convert, pitchcheck, "
+                    "vmafcheck, selfupdate (see the top of the script for details).",
+        epilog="Audio: --stretch keeps the pitch (broadcaster pitch-corrected the 25p audio), "
+               "--no-stretch resamples and lowers the pitch to the original (uncorrected "
+               "speed-up); without either, convert runs pitchcheck on audio track 0 first. "
+               "GPU encoders: --encoder amf for an AMD GPU on Windows (natively, or from WSL2 "
                "through the Windows ffmpeg.exe); --encoder vaapi for an AMD/Intel GPU on native "
                f"Linux. Needs ffmpeg >= {MIN_FFMPEG[0]}.{MIN_FFMPEG[1]} ({FFMPEG_RELEASES}, "
                "Windows: winget install Gyan.FFmpeg) and mkvmerge (MKVToolNix).")
+    ap.add_argument("command", choices=COMMANDS, help="convert | pitchcheck | vmafcheck | selfupdate")
     ap.add_argument("input", nargs="?")
-    ap.add_argument("-o", "--output", help="output (default <input>.24p.<encoder+setting>.mkv)")
+    ap.add_argument("-o", "--output", help="output (default <input>.24p.<encoder+setting>.mkv); "
+                                           "vmafcheck: which output to measure")
     ap.add_argument("--ffbin", default="/usr/local/ffmpeg/bin",
                     help="dir with ffmpeg/ffprobe (default /usr/local/ffmpeg/bin, else PATH)")
     ap.add_argument("--ok", action="store_true", help=f"accept an ffmpeg older than "
                                                        f"{MIN_FFMPEG[0]}.{MIN_FFMPEG[1]}")
+    ap.add_argument("--stretch", action="store_true",
+                    help="convert: slow audio down with pitch preserved")
+    ap.add_argument("--no-stretch", action="store_true",
+                    help="convert: slow audio down by resampling (pitch goes down to the original)")
+    ap.add_argument("--stretch-method", choices=["auto", "r3", "r2", "atempo"], default="auto",
+                    help="method for --stretch: auto = rubberband R3 if available, else atempo")
+    ap.add_argument("--track", type=int, default=0, help="pitchcheck: audio track (default 0)")
     ap.add_argument("--encoder", choices=["x265", "amf", "vaapi"], default="x265",
                     help="x265 (default), amf (AMD GPU, Windows/WSL), vaapi (AMD/Intel GPU, native Linux)")
     ap.add_argument("--crf", default="25", help="x265 CRF (default 25)")
@@ -642,26 +916,22 @@ def main():
     ap.add_argument("--start", type=float, default=0,
                     help="start at N seconds (test clips; subtitles/chapters left out)")
     ap.add_argument("--duration", type=float, default=0, help="only N seconds of input (for testing)")
-    ap.add_argument("--stretch", choices=["auto", "r3", "r2", "atempo"], default="auto",
-                    help="audio time-stretch: auto = rubberband R3 if available, else atempo")
-    ap.add_argument("--dry-run", "-n", action="store_true", help="only show what would be done")
-    ap.add_argument("--vmaf", action="store_true", help="after converting, compare with the original by VMAF")
-    ap.add_argument("--vmaf-only", action="store_true", help="only VMAF-compare an existing output")
+    ap.add_argument("--dry-run", "-n", action="store_true", help="convert: only show what would be done")
+    ap.add_argument("--vmaf", action="store_true", help="convert: afterwards compare with the original by VMAF")
     ap.add_argument("--vmaf-subsample", type=int, default=5,
                     help="score every N-th frame (default 5; 1 = all, slower)")
-    ap.add_argument("--selfupdate", action="store_true",
-                    help="update this script from GitHub (asks first); also: mkv50to24.py selfupdate")
-    ap.add_argument("--yes", action="store_true", help="with --selfupdate: do not ask")
+    ap.add_argument("--yes", action="store_true", help="selfupdate: do not ask")
     ap.add_argument("--version", action="version", version=f"mkv50to24.py version {VERSION}")
     args = ap.parse_args()
 
-    if args.selfupdate or args.input == "selfupdate":   # also as a command word, like mediathek_mkv.py
+    if args.command == "selfupdate":
         return selfupdate(args.yes)
     if not args.input:
-        ap.print_help()
-        return 2
+        sys.exit(f"error: {args.command} needs an input file")
     if not os.path.isfile(args.input):
         sys.exit(f"error: {args.input}: no such file")
+    if args.stretch and args.no_stretch:
+        sys.exit("error: --stretch and --no-stretch exclude each other")
 
     mkvmerge = find_tools(args)
     check_ffmpeg(FF, "ffmpeg", args.ok, args.encoder == "amf")
@@ -669,14 +939,30 @@ def main():
     dst = args.output or os.path.splitext(args.input)[0] + f".24p.{out_tag(args)}.mkv"
     if os.path.realpath(dst) == os.path.realpath(args.input):
         sys.exit("error: output would overwrite the input")
+    if args.command == "pitchcheck":
+        res, _, _ = pitch_check(args.input, args.track)
+        return 0 if res != "unclear" else 3
+    if args.command == "vmafcheck":
+        return vmafcheck(args, dst)
+
+    # convert: decide how to slow the audio down
+    if args.stretch:
+        audio_mode = "stretch"
+    elif args.no_stretch:
+        audio_mode = "resample"
+    elif not any(x["codec_type"] == "audio" for x in probe(args.input)[0]):
+        audio_mode = "stretch"
+    else:
+        res, mean, _ = pitch_check(args.input, 0, verbose=False)
+        if res == "unclear":
+            print(f"\nconvert stopped: pitchcheck cannot tell whether the audio was pitch-corrected.\n"
+                  f"  Listen to the source and choose:\n"
+                  f"    --stretch     voices/music sound natural (pitch-corrected broadcast)\n"
+                  f"    --no-stretch  they sound slightly high/fast (uncorrected speed-up)\n"
+                  f"  Details: {os.path.basename(sys.argv[0])} pitchcheck {args.input}", file=sys.stderr)
+            return 3
+        audio_mode = "stretch" if res == "corrected" else "resample"
     vtmp, atmp = dst + ".tmp-v.mkv", dst + ".tmp-a.mkv"
-    if args.vmaf_only:
-        if not os.path.exists(dst):
-            sys.exit(f"error: {dst} does not exist")
-        st, _ = probe(args.input)
-        w = next(s["width"] for s in st if s["codec_type"] == "video")
-        return 0 if vmaf_eval(args.input, dst, w, args.duration, args.vmaf_subsample,
-                              os.cpu_count() or 4, args.start) is not None else 1
 
     streams, fmt = probe(args.input)
     vids = [s for s in streams if s["codec_type"] == "video"
@@ -696,7 +982,11 @@ def main():
     if args.encoder == "x265" and "libx265" not in encoders:
         guidance(f"error: {FF} has no libx265 encoder.")
         sys.exit(2)
-    tempo, tempo_name = stretch_filter(args.stretch, filters)
+    if audio_mode == "stretch":
+        tempo, tempo_name = stretch_filter(args.stretch_method, filters)
+        tempo_name = f"tempo 0.96 via {tempo_name}, pitch kept (--stretch)"
+    else:
+        tempo, tempo_name = None, "resampling x24/25, pitch down to the original (--no-stretch)"
     ten = "10" in v.get("pix_fmt", "") or "12" in v.get("pix_fmt", "")
     pix = "yuv420p10le" if ten else "yuv420p"
 
@@ -743,7 +1033,7 @@ def main():
                ["-i", args.input, "-map", f"0:{v['index']}", "-an", "-sn", "-dn", "-map_chapters", "-1",
                 "-filter:v", VF_24P, "-enc_time_base:v", "demux",
                 "-c:v", "libx265", "-preset", args.preset, "-pix_fmt", pix, "-x265-params", xp, vtmp]
-    print(f"audio : tempo 0.96 via {tempo_name}")
+    print(f"audio : {tempo_name}")
     aargs = []
     for i, s in enumerate(auds):
         a, desc = audio_args(i, s, encoders, tempo, args.input)
@@ -762,7 +1052,12 @@ def main():
         print("subs/chapters: left out (--start)")
     else:
         print("subs/chapters/attachments: from the original, timestamps x25/24 by mkvmerge")
-        mm += ["-D", "-A", "--no-buttons", "--sync", "-1:0,25/24", "--chapter-sync", "0,25/24", args.input]
+        mm += ["-D", "-A", "--no-buttons", "--sync", "-1:0,25/24"]
+        if has_chapters(args.input):
+            mm += ["--chapter-sync", "0,25/24"]
+        else:
+            print("note: source has no chapters - nothing to stretch")
+        mm += [args.input]
     print(f"output: {dst}")
     if args.dry_run:
         for c in (vcmd, acmd, mm):
@@ -814,7 +1109,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 2)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 3)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -826,23 +1121,34 @@ if __name__ == "__main__":
 #   Write a Python 3 program "mkv50to24.py" (standard library only, external
 #   tools ffmpeg/ffprobe and mkvmerge) that converts a 50fps video file which
 #   is really 25p with every frame doubled (a 24fps film/series broadcast
-#   with PAL speed-up) back to 24p at the original speed, output MKV:
+#   with PAL speed-up) back to 24p at the original speed, output MKV.
+#   The first parameter is always a command: convert (the conversion),
+#   pitchcheck, vmafcheck, selfupdate; a file name given first gets an error
+#   with a hint "mkv50to24.py convert <file>".
 #   - video: keep every 2nd frame with framestep=2 (keeps original
 #     timestamps and sets the rate for the encoder), then
 #     setpts=PTS*25/24,fps=24 and -enc_time_base:v demux, so the timing and
 #     audio sync stay exact (do not use setpts=N/(25*TB) or -r, they lose a
 #     non-zero start time or round it). Refuse input that is not ~50 fps.
-#   - audio: every track stretched to the new length with pitch preserved
-#     and re-encoded with the same codec, channel count/layout, sample rate
-#     and bitrate as the source (bitrate from ffprobe bit_rate, MKV BPS tags,
+#   - audio: every track slowed down by 24/25 to the new length, either
+#     --no-stretch: plain resampling (asetrate=<rate>*24/25,aresample=<rate>
+#     per track), which also lowers the pitch to the original - right when
+#     the broadcaster sped up without pitch correction, and artifact-free;
+#     or --stretch: pitch preserved (prompt 3). Without either option,
+#     convert first runs pitchcheck (prompt 7) on audio track 0 and applies
+#     its result to all tracks; if it is unclear, convert stops (exit 3) and
+#     asks for --stretch or --no-stretch. Re-encode with the same codec,
+#     channel count/layout, sample rate and bitrate as the source (bitrate from ffprobe bit_rate, MKV BPS tags,
 #     else measured from the first 10 minutes of packets; AC3 max 640k,
 #     E-AC3 max 1536k, FLAC lossless, unencodable codecs like DTS/TrueHD ->
 #     E-AC3 with a note).
 #   - Audio and video are encoded in two separate ffmpeg runs into temporary
 #     MKVs; mkvmerge then combines them with the original's subtitles,
 #     chapters, attachments and tags, all stretched by 25/24
-#     (--sync -1:0,25/24 and --chapter-sync 0,25/24 on the original with
-#     -D -A); mkvmerge exit code 1 = warnings only. Temp files removed.
+#     (--sync -1:0,25/24 on the original with -D -A, and --chapter-sync
+#     0,25/24 only if ffprobe finds chapters - otherwise print a note, since
+#     mkvmerge warns "track with the ID -2 not found" for chapter-less files);
+#     mkvmerge exit code 1 = warnings only. Temp files removed.
 #   - Report at the end: total time, video encode time and fps, output and
 #     input size, video size and Mbit/s (from the output's video packets),
 #     input vs output duration (from the video frame count / 24) with the
@@ -893,13 +1199,16 @@ if __name__ == "__main__":
 #   2-second test tone that the output differs from R2 (library >= 3);
 #   otherwise fall back to atempo=0.96 (measured cleaner than R2, whose
 #   periodic level ripple crackles on sustained/gliding tones).
-#   --stretch auto|r3|r2|atempo.
+#   --stretch-method auto|r3|r2|atempo selects it for --stretch.
 #
 # Prompt 4 (quality check and test clips):
 #   --start S / --duration D limit the conversion to that stretch of the
 #   input (-ss and -t as input options; subtitles/chapters left out with
-#   --start). --vmaf after converting and --vmaf-only for an existing
-#   output: libvmaf of the output against the original's kept frames:
+#   --start). --vmaf after converting, and the command vmafcheck for
+#   existing outputs (-o, or else every <input>.24p.*.mkv except temp
+#   files, with a comparison table of size, mean, min, 1% low and 5% when
+#   there are several): libvmaf of the output against the original's kept
+#   frames:
 #   [0]settb=1/24,setpts=N[d];[1]framestep=2,settb=1/24,setpts=N[r];
 #   libvmaf with model vmaf_4k_v0.6.1 for >= 2560 px wide else vmaf_v0.6.1,
 #   n_subsample (--vmaf-subsample 5), shortest=1, JSON log written as plain
@@ -931,11 +1240,31 @@ if __name__ == "__main__":
 # Prompt 6:
 #   Add a changelog comment at the top (numeric versions, VERSION constant)
 #   and this prompt list at the end, and keep both updated with every new
-#   version. Add "selfupdate [--yes]" (as command word in place of the
-#   input file, and as option --selfupdate) and --version: fetch
+#   version. Add the command "selfupdate [--yes]" and --version: fetch
 #   https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/
 #   mkv50to24.py (plain raw URL, no GitHub API), compare VERSION, show the
 #   changelog entries of newer versions, check that the file compiles, ask
 #   (or --yes; no terminal -> refuse), keep the old file as <name>.v<N> and
 #   replace atomically.
+#
+# Prompt 7 (pitchcheck):
+#   Command pitchcheck <file> [--track N] (and the automatic check in
+#   convert): decide whether the 25p audio was pitch-corrected. Film/series
+#   music is tuned to the A440 semitone grid (orchestras +8..+12 cents); an
+#   uncorrected 25/24 speed-up moves every note +70.7 cents (= -29.3 mod
+#   100). Decode 24 stretches of 15 s spread over the track with ffmpeg to
+#   mono s16le at 11025 Hz; Hann-windowed FFT of 8192 (hop 4096; numpy if
+#   available, else a pure-Python radix-2 FFT); spectral peaks 110..1800 Hz
+#   above 8% of the frame maximum and 6x the median (noise floor), frame
+#   maximum >= 8x floor, parabolic interpolation on log magnitude; keep
+#   only sustained tones (a peak within 8 cents in the previous window);
+#   deviation of each from the nearest A440 semitone in cents, weighted by
+#   log(peak/floor); weighted circular mean (period 100 cents) and
+#   concentration R. Fewer than 50 tones or R < 0.08 -> unclear; mean in
+#   -12..+20 -> corrected (--stretch); -42..-17 -> uncorrected
+#   (--no-stretch); else unclear. Print the result line; the command also
+#   prints a 10-cent histogram with marks at -29, 0, +8..12, the per-stretch
+#   means with clear tuning, where the music would sit after resampling,
+#   and mains hum at 50/52.1/60/62.5 Hz (60 -> 62.5 or 50 -> 52.1 Hz would
+#   indicate an uncorrected speed-up). Exit 3 if unclear.
 # ============================================================================
