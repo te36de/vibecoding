@@ -2,6 +2,13 @@
 # ============================================================================
 # mkv50to24.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 5
+#   - Help reorganised: "mkv50to24.py -h" explains the commands with
+#     examples, "mkv50to24.py COMMAND -h" shows that command's options in
+#     groups (output, encoder, x265, AMD, VA-API, audio, test clips/quality,
+#     tools) with a longer description and examples. Options now follow the
+#     command (mkv50to24.py convert ep.mkv --encoder x265).
+#
 # Version 4
 #   - convert: new default --encoder auto: on Windows and in WSL the AMD GPU
 #     encoder (hevc_amf through the Windows ffmpeg.exe) is used if it is
@@ -124,7 +131,7 @@ try:
 except ImportError:
     np = None
 
-VERSION = 4
+VERSION = 5
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mkv50to24.py"
 FFMPEG_RELEASES = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases"
 MIN_FFMPEG = (9, 1)
@@ -881,8 +888,8 @@ def vmafcheck(args, dst_default):
         outs = sorted(f for f in glob.glob(glob.escape(stem) + ".24p.*.mkv")
                       if ".tmp-" not in f)
     if not outs:
-        sys.exit(f"error: no output found ({dst_default} or other {os.path.splitext(args.input)[0]}"
-                 f".24p.*.mkv); give it with -o")
+        sys.exit(f"error: no output {os.path.splitext(args.input)[0]}.24p.*.mkv found; "
+                 f"give it with -o")
     st, _ = probe(args.input)
     w = next(x["width"] for x in st if x["codec_type"] == "video")
     res = []
@@ -909,60 +916,198 @@ def main():
     if first and first not in COMMANDS and os.path.exists(first):
         sys.exit(f"error: the first parameter must be a command ({', '.join(COMMANDS)}), e.g.\n"
                  f"  {os.path.basename(sys.argv[0])} convert {first}")
+    me = os.path.basename(sys.argv[0])
+    RF = argparse.RawDescriptionHelpFormatter
     ap = argparse.ArgumentParser(
-        description="50fps (25p doubled) -> 24p at original speed: commands convert, pitchcheck, "
-                    "vmafcheck, selfupdate (see the top of the script for details).",
-        epilog="Audio: --stretch keeps the pitch (broadcaster pitch-corrected the 25p audio), "
-               "--no-stretch resamples and lowers the pitch to the original (uncorrected "
-               "speed-up); without either, convert runs pitchcheck on audio track 0 first. "
-               "Encoder: default auto = AMD GPU (amf) when usable on Windows/WSL, else x265. "
-               "GPU encoders: --encoder amf for an AMD GPU on Windows (natively, or from WSL2 "
-               "through the Windows ffmpeg.exe); --encoder vaapi for an AMD/Intel GPU on native "
-               f"Linux. Needs ffmpeg >= {MIN_FFMPEG[0]}.{MIN_FFMPEG[1]} ({FFMPEG_RELEASES}, "
-               "Windows: winget install Gyan.FFmpeg) and mkvmerge (MKVToolNix).")
-    ap.add_argument("command", choices=COMMANDS, help="convert | pitchcheck | vmafcheck | selfupdate")
-    ap.add_argument("input", nargs="?")
-    ap.add_argument("-o", "--output", help="output (default <input>.24p.<encoder+setting>.mkv); "
-                                           "vmafcheck: which output to measure")
-    ap.add_argument("--ffbin", default="/usr/local/ffmpeg/bin",
-                    help="dir with ffmpeg/ffprobe (default /usr/local/ffmpeg/bin, else PATH)")
-    ap.add_argument("--ok", action="store_true", help=f"accept an ffmpeg older than "
-                                                       f"{MIN_FFMPEG[0]}.{MIN_FFMPEG[1]}")
-    ap.add_argument("--stretch", action="store_true",
-                    help="convert: slow audio down with pitch preserved")
-    ap.add_argument("--no-stretch", action="store_true",
-                    help="convert: slow audio down by resampling (pitch goes down to the original)")
-    ap.add_argument("--stretch-method", choices=["auto", "r3", "r2", "atempo"], default="auto",
-                    help="method for --stretch: auto = rubberband R3 if available, else atempo")
-    ap.add_argument("--track", type=int, default=0, help="pitchcheck: audio track (default 0)")
-    ap.add_argument("--encoder", choices=["auto", "x265", "amf", "vaapi"], default="auto",
-                    help="auto (default: amf if usable on Windows/WSL, else x265), x265, "
-                         "amf (AMD GPU, Windows/WSL), vaapi (AMD/Intel GPU, native Linux)")
-    ap.add_argument("--crf", default="25", help="x265 CRF (default 25)")
-    ap.add_argument("--preset", default="slow", help="x265 preset (default slow)")
-    ap.add_argument("--maxrate", type=int, default=0, help="x265 VBV max rate kbit/s (default 0 = no cap)")
-    ap.add_argument("--bufsize", type=int, default=0, help="x265 VBV buffer kbit (default 2 x maxrate)")
-    ap.add_argument("--x265-params", default="", help="extra x265 params")
-    ap.add_argument("--ffwin", help="Windows ffmpeg.exe for --encoder amf in WSL (default: found automatically)")
-    ap.add_argument("--amf-q", default="27", help="AMF QP for cqp / quality level for qvbr (default 27)")
-    ap.add_argument("--amf-rc", choices=["cqp", "vbr", "qvbr"], default="cqp",
-                    help="AMF rate control: cqp (--amf-q), vbr (peak-limited VBR with VBAQ, "
-                         "--amf-bitrate), qvbr (not supported by all GPUs); default cqp")
-    ap.add_argument("--amf-bitrate", type=int, default=4000, help="target kbit/s for --amf-rc vbr (default 4000)")
-    ap.add_argument("--amf-extra", default="", help="extra ffmpeg options for hevc_amf")
-    ap.add_argument("--vaapi-device", default="/dev/dri/renderD128", help="VA-API device (default /dev/dri/renderD128)")
-    ap.add_argument("--vaapi-q", default="27", help="VA-API constant QP (default 27)")
-    ap.add_argument("--start", type=float, default=0,
-                    help="start at N seconds (test clips; subtitles/chapters left out)")
-    ap.add_argument("--duration", type=float, default=0, help="only N seconds of input (for testing)")
-    ap.add_argument("--dry-run", "-n", action="store_true", help="convert: only show what would be done")
-    ap.add_argument("--vmaf", action="store_true", help="convert: afterwards compare with the original by VMAF")
-    ap.add_argument("--vmaf-subsample", type=int, default=5,
-                    help="score every N-th frame (default 5; 1 = all, slower)")
-    ap.add_argument("--yes", action="store_true", help="selfupdate: do not ask")
-    ap.add_argument("--version", action="version", version=f"mkv50to24.py version {VERSION}")
-    args = ap.parse_args()
+        prog=me, formatter_class=RF,
+        usage=f"{me} COMMAND [options] ...   ({me} COMMAND -h for the options of a command)",
+        description=f"""\
+Convert 50fps video that is really 25p with every frame doubled (a 24fps film
+or series broadcast with PAL speed-up, e.g. from ARD/ZDF Mediathek) back to
+24p at the original speed: video re-encoded at 24 fps, audio slowed down by
+24/25 (with or without pitch correction, decided automatically), subtitles
+and chapters stretched to match.
 
+commands:
+  convert FILE      do the conversion -> FILE.24p.<encoder+setting>.mkv
+                      {me} convert ep.mkv
+                      {me} convert ep.mkv --encoder x265 --crf 23
+                      {me} convert ep.mkv --start 900 --duration 180 --vmaf
+  pitchcheck FILE   was the 25p audio pitch-corrected by the broadcaster?
+                    (decides --stretch / --no-stretch; convert runs it itself)
+                      {me} pitchcheck ep.mkv
+  vmafcheck FILE    VMAF quality of existing outputs FILE.24p.*.mkv against
+                    the original, with a comparison table
+                      {me} vmafcheck ep.mkv
+  selfupdate        update this script from GitHub
+                      {me} selfupdate""",
+        epilog=f"""\
+Needs ffmpeg/ffprobe >= {MIN_FFMPEG[0]}.{MIN_FFMPEG[1]} (searched in /usr/local/ffmpeg/bin, then PATH;
+Linux builds: {FFMPEG_RELEASES},
+Windows: winget install Gyan.FFmpeg) and mkvmerge (MKVToolNix).
+Version {VERSION}.""")
+    ap.add_argument("--version", action="version", version=f"mkv50to24.py version {VERSION}")
+    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
+
+    def add_tools(parser):                                    # shared by the file commands, listed last
+        tg = parser.add_argument_group("tools")
+        tg.add_argument("--ffbin", default="/usr/local/ffmpeg/bin", metavar="DIR",
+                        help="directory with ffmpeg/ffprobe (default /usr/local/ffmpeg/bin, else PATH)")
+        tg.add_argument("--ok", action="store_true",
+                        help=f"run even with an ffmpeg older than {MIN_FFMPEG[0]}.{MIN_FFMPEG[1]}")
+
+    # ---- convert
+    cv = sub.add_parser("convert", formatter_class=RF,
+                        help="do the conversion",
+                        usage=f"{me} convert FILE [options]",
+                        description=f"""\
+Convert FILE (50 fps, really 25p with doubled frames) to 24p at the original
+speed and write FILE.24p.<tag>.mkv, tag = encoder + setting, e.g. x265crf25,
+amfq27, amfvbr3500, vaapiq27. The input is never overwritten.
+
+  video:  every 2nd frame dropped, timing stretched by 25/24, re-encoded at
+          24 fps; colour/HDR signalling taken over. Encoder default "auto":
+          the AMD GPU (hevc_amf) when usable on Windows/WSL, else x265.
+  audio:  every track slowed down by 24/25 and re-encoded with its own codec,
+          layout, sample rate and bitrate. Without --stretch/--no-stretch,
+          pitchcheck on audio track 0 decides; if it is unclear, convert stops.
+  subs, chapters, attachments: taken over, timestamps stretched by mkvmerge.
+
+examples:
+  {me} convert ep.mkv                         everything automatic
+  {me} convert ep.mkv --encoder x265          CPU: smaller file, much slower
+  {me} convert ep.mkv --encoder amf --amf-q 25
+  {me} convert ep.mkv --no-stretch            audio was sped up uncorrected
+  {me} convert ep.mkv -n                      show the plan and commands only
+  {me} convert ep.mkv --start 900 --duration 180 --vmaf   3-minute test clip""")
+    cv.add_argument("input", metavar="FILE", help="the 50fps source file")
+    g = cv.add_argument_group("output")
+    g.add_argument("-o", "--output", metavar="OUT", help="output file (default FILE.24p.<tag>.mkv)")
+    g.add_argument("-n", "--dry-run", action="store_true",
+                   help="only print the analysis and the ffmpeg/mkvmerge commands")
+    g = cv.add_argument_group("video encoder")
+    g.add_argument("--encoder", choices=["auto", "x265", "amf", "vaapi"], default="auto",
+                   help="auto (default): amf when usable on Windows/WSL, else x265; "
+                        "x265: CPU, best quality per size, slow; amf: AMD GPU on Windows (natively "
+                        "or from WSL), ~35x faster, ~35%% larger at the same quality; "
+                        "vaapi: AMD/Intel GPU on native Linux")
+    g = cv.add_argument_group("x265 (--encoder x265)")
+    g.add_argument("--crf", default="25", help="quality, lower = better and larger (default 25)")
+    g.add_argument("--preset", default="slow", help="speed/efficiency preset (default slow)")
+    g.add_argument("--maxrate", type=int, default=0, metavar="KBIT",
+                   help="VBV peak rate cap in kbit/s (default 0 = none; a broadcaster's streaming "
+                        "cap like 4500 starves hard scenes)")
+    g.add_argument("--bufsize", type=int, default=0, metavar="KBIT", help="VBV buffer (default 2 x maxrate)")
+    g.add_argument("--x265-params", default="", metavar="P", help="extra x265 parameters, a=b:c=d")
+    g = cv.add_argument_group("AMD GPU (--encoder amf, Windows or WSL)")
+    g.add_argument("--amf-q", default="27", metavar="Q",
+                   help="constant QP, lower = better and larger (default 27 ~ size of x265 CRF 25)")
+    g.add_argument("--amf-rc", choices=["cqp", "vbr", "qvbr"], default="cqp",
+                   help="rate control: cqp (default, --amf-q), vbr (target --amf-bitrate, with VBAQ), "
+                        "qvbr (not supported by all GPUs)")
+    g.add_argument("--amf-bitrate", type=int, default=4000, metavar="KBIT", help="target for --amf-rc vbr")
+    g.add_argument("--ffwin", metavar="EXE", help="the Windows ffmpeg.exe when running in WSL "
+                                                  "(default: found automatically)")
+    g.add_argument("--amf-extra", default="", metavar="OPTS", help="extra ffmpeg options for hevc_amf")
+    g = cv.add_argument_group("VA-API (--encoder vaapi, native Linux)")
+    g.add_argument("--vaapi-q", default="27", metavar="Q", help="constant QP (default 27)")
+    g.add_argument("--vaapi-device", default="/dev/dri/renderD128", metavar="DEV",
+                   help="render device (default /dev/dri/renderD128)")
+    g = cv.add_argument_group("audio")
+    g.add_argument("--stretch", action="store_true",
+                   help="slow down with pitch preserved: the broadcaster pitch-corrected the 25p audio")
+    g.add_argument("--no-stretch", action="store_true",
+                   help="slow down by resampling, pitch goes down to the original: the broadcaster "
+                        "sped up without correction (artifact-free)")
+    g.add_argument("--stretch-method", choices=["auto", "r3", "r2", "atempo"], default="auto",
+                   help="for --stretch: auto = Rubber Band R3 if available, else atempo")
+    g = cv.add_argument_group("test clips and quality")
+    g.add_argument("--start", type=float, default=0, metavar="SEC",
+                   help="convert from this input second on (subtitles/chapters are left out)")
+    g.add_argument("--duration", type=float, default=0, metavar="SEC", help="convert only this many input seconds")
+    g.add_argument("--vmaf", action="store_true", help="afterwards measure VMAF against the original")
+    g.add_argument("--vmaf-subsample", type=int, default=5, metavar="N",
+                   help="score every N-th frame (default 5; 1 = all, slower)")
+    add_tools(cv)
+
+    # ---- pitchcheck
+    pc = sub.add_parser("pitchcheck", formatter_class=RF,
+                        help="was the audio pitch-corrected?",
+                        usage=f"{me} pitchcheck FILE [--track N]",
+                        description=f"""\
+Find out whether the broadcaster corrected the pitch when speeding the 24fps
+production up to 25p. Film and series music is tuned to the A = 440 Hz
+semitone grid; an uncorrected speed-up shifts every note by +71 cents (4%).
+Sustained tones in 24 stretches of 15 s are measured against that grid.
+
+  result "ORIGINAL PITCH"        -> convert with --stretch (pitch kept)
+  result "UNCORRECTED SPEED-UP"  -> convert with --no-stretch (resampling
+                                    brings the pitch back to the original)
+  result "unclear"               -> too little music; decide by listening
+                                    (exit code 3)
+
+convert runs this automatically on audio track 0 when neither --stretch nor
+--no-stretch is given.
+
+examples:
+  {me} pitchcheck ep.mkv
+  {me} pitchcheck ep.mkv --track 1         the second audio track""")
+    pc.add_argument("input", metavar="FILE")
+    pc.add_argument("--track", type=int, default=0, metavar="N", help="audio track number (default 0)")
+    add_tools(pc)
+
+    # ---- vmafcheck
+    vc = sub.add_parser("vmafcheck", formatter_class=RF,
+                        help="VMAF quality of existing outputs",
+                        usage=f"{me} vmafcheck FILE [-o OUT] [options]",
+                        description=f"""\
+Measure the quality of converted outputs against the original FILE with
+VMAF (frame by frame against the original's kept frames; 4K model for
+sources >= 2560 px wide). Without -o every existing FILE.24p.*.mkv is
+measured and, if there are several, compared in a table (size, mean, min,
+worst 1%%, 5%% percentile). Per-frame values go to OUT.vmaf.json.
+Rule of thumb: mean >= 95 and worst 1%% >= 93 show no visible difference.
+Needs an ffmpeg with libvmaf.
+
+examples:
+  {me} vmafcheck ep.mkv
+  {me} vmafcheck ep.mkv -o ep.24p.amfq27.mkv
+  {me} vmafcheck ep.mkv --start 900 --duration 187.5 -o clip.mkv   a test clip""")
+    vc.add_argument("input", metavar="FILE", help="the original 50fps file")
+    vc.add_argument("-o", "--output", metavar="OUT", help="measure only this output")
+    vc.add_argument("--vmaf-subsample", type=int, default=5, metavar="N",
+                    help="score every N-th frame (default 5; 1 = all, slower)")
+    vc.add_argument("--start", type=float, default=0, metavar="SEC",
+                    help="the output is a test clip starting at this second of FILE")
+    vc.add_argument("--duration", type=float, default=0, metavar="SEC",
+                    help="compare only this many seconds of the output")
+    add_tools(vc)
+
+    # ---- selfupdate
+    su = sub.add_parser("selfupdate", formatter_class=RF, help="update this script from GitHub",
+                        usage=f"{me} selfupdate [--yes]",
+                        description=f"""\
+Compare with the version on GitHub ({UPDATE_URL}),
+show what changed, ask, keep the current file as NAME.v<version> and
+replace it.
+
+examples:
+  {me} selfupdate
+  {me} selfupdate --yes""")
+    su.add_argument("--yes", action="store_true", help="do not ask")
+
+    if len(sys.argv) == 1:
+        ap.print_help()
+        return 2
+    args = ap.parse_args()
+    # options of other commands keep their defaults (shared code reads them)
+    for k, v in vars(cv.parse_args(["x"])).items():
+        if not hasattr(args, k):
+            setattr(args, k, v)
+
+    if args.command is None:
+        ap.print_help()
+        return 2
     if args.command == "selfupdate":
         return selfupdate(args.yes)
     if not args.input:
@@ -976,7 +1121,7 @@ def main():
     check_ffmpeg(FF, "ffmpeg", args.ok, args.encoder == "amf")
 
     dst = args.output or os.path.splitext(args.input)[0] + f".24p.{out_tag(args)}.mkv"
-    if os.path.realpath(dst) == os.path.realpath(args.input):
+    if args.command == "convert" and os.path.realpath(dst) == os.path.realpath(args.input):
         sys.exit("error: output would overwrite the input")
     if args.command == "pitchcheck":
         res, _, _ = pitch_check(args.input, args.track)
@@ -1154,7 +1299,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 4)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 5)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1168,8 +1313,12 @@ if __name__ == "__main__":
 #   is really 25p with every frame doubled (a 24fps film/series broadcast
 #   with PAL speed-up) back to 24p at the original speed, output MKV.
 #   The first parameter is always a command: convert (the conversion),
-#   pitchcheck, vmafcheck, selfupdate; a file name given first gets an error
-#   with a hint "mkv50to24.py convert <file>".
+#   pitchcheck, vmafcheck, selfupdate (argparse sub-parsers; options follow
+#   the command); a file name given first gets an error with a hint
+#   "mkv50to24.py convert <file>". Help: "mkv50to24.py -h" explains every
+#   command in a few lines with examples; "mkv50to24.py COMMAND -h" gives a
+#   longer description, examples and the options grouped (output, video
+#   encoder, x265, AMD GPU, VA-API, audio, test clips and quality, tools).
 #   - video: keep every 2nd frame with framestep=2 (keeps original
 #     timestamps and sets the rate for the encoder), then
 #     setpts=PTS*25/24,fps=24 and -enc_time_base:v demux, so the timing and
