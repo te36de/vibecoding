@@ -2,6 +2,18 @@
 # ============================================================================
 # mkv50to24.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 6
+#   - GPU QP default by resolution: 22 for Full HD and smaller sources, 27
+#     for 4K (--amf-q / --vaapi-q). Measured on a grainy 1080p film: QP 27
+#     gave VMAF worst-1% 88, QP 22 gave 93 at ~83% of the source size.
+#   - convert --vmaf measures VMAF inside the encode run (loopback decoding,
+#     ffmpeg >= 7.1 with libvmaf in the encoding ffmpeg, for AMF the Windows
+#     ffmpeg.exe); otherwise, as before, in a separate run afterwards.
+#   - VMAF results (convert --vmaf and vmafcheck) now come with an
+#     assessment: more than needed / transparent / slight losses in hard
+#     scenes / visible losses likely, and a concrete suggestion for the
+#     quality setting (e.g. "try --amf-q 24 for a smaller file").
+#
 # Version 5
 #   - Help reorganised: "mkv50to24.py -h" explains the commands with
 #     examples, "mkv50to24.py COMMAND -h" shows that command's options in
@@ -131,7 +143,7 @@ try:
 except ImportError:
     np = None
 
-VERSION = 5
+VERSION = 6
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mkv50to24.py"
 FFMPEG_RELEASES = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases"
 MIN_FFMPEG = (9, 1)
@@ -735,7 +747,7 @@ def winpath(p):
 
 # ---------------------------------------------------------------- VMAF
 
-def vmaf_eval(orig, dst, width, duration, subsample, threads, start=0):
+def vmaf_eval(orig, dst, width, duration, subsample, threads, start=0, setting=None):
     """VMAF of dst (24p) against the original's kept frames (every 2nd, 50p)."""
     model = "vmaf_4k_v0.6.1" if width >= 2560 else "vmaf_v0.6.1"
     log = dst + ".vmaf.json"
@@ -764,19 +776,118 @@ def vmaf_eval(orig, dst, width, duration, subsample, threads, start=0):
         return None
     shutil.move(tlog, log)
     shutil.rmtree(tdir, ignore_errors=True)
+    return vmaf_report(log, subsample, time.time() - t0, setting)
+
+
+def setting_of(args):
+    """(option, value, +1 if a higher value gives a smaller file / -1 if larger) or None."""
+    if args.encoder == "x265":
+        return "--crf", float(args.crf), +1
+    if args.encoder == "amf":
+        if args.amf_rc == "cqp":
+            return "--amf-q", float(args.amf_q), +1
+        if args.amf_rc == "vbr":
+            return "--amf-bitrate", float(args.amf_bitrate), -1
+        return None
+    if args.encoder == "vaapi":
+        return "--vaapi-q", float(args.vaapi_q), +1
+    return None
+
+
+def setting_from_name(path):
+    m = re.search(r"\.24p\.(x265crf|amfq|vaapiq|amfvbr)(\d+(?:\.\d+)?)\.mkv$", path)
+    if not m:
+        return None
+    opt = {"x265crf": "--crf", "amfq": "--amf-q", "vaapiq": "--vaapi-q", "amfvbr": "--amf-bitrate"}[m.group(1)]
+    return opt, float(m.group(2)), (-1 if opt == "--amf-bitrate" else +1)
+
+
+def suggest(setting, better):
+    """the setting moved `better` steps towards quality (negative: towards a smaller file);
+    one step = 2 for CRF/QP (lower = better), x1.25 for a bitrate."""
+    opt, val, dirn = setting
+    if opt == "--amf-bitrate":
+        return f"{opt} {int(round(val * 1.25 ** better / 100) * 100)}"
+    return f"{opt} {val - dirn * 2 * better:g}"
+
+
+def assess(st, setting):
+    """plain-language reading of the VMAF numbers. Reference points (streaming industry):
+    VMAF 95 is on average indistinguishable from the source, 93 is the usual 'good enough'
+    target (indistinguishable or noticeable-but-not-annoying), differences below ~2 points
+    are not visible, ~6 points is a just noticeable difference."""
+    m, l1 = st["mean"], st["low1"]
+    lines = []
+    if m >= 97 and l1 >= 95:
+        lines.append("MORE THAN NEEDED: overall and even the hardest scenes are above 95 "
+                     "(indistinguishable from the source) - bits are spent on quality nobody sees.")
+        if setting:
+            lines.append(f"  suggestion: for a smaller file try {suggest(setting, -1)} "
+                         "(should stay invisible), then check again")
+    elif m >= 95 and l1 >= 93:
+        lines.append("TRANSPARENT: overall >= 95 (indistinguishable from the source), the hardest "
+                     "1% of frames >= 93 ('good enough') - no visible difference expected. Keep it.")
+    elif m >= 95:
+        lines.append(f"MOSTLY TRANSPARENT: overall >= 95, but the hardest 1% of frames reach only "
+                     f"{l1:.1f} (< 93): in demanding scenes (grain, dark gradients, fast motion) "
+                     "slight losses may be visible when looking closely.")
+        if setting:
+            lines.append(f"  suggestion: for archive quality try {suggest(setting, +1)}")
+    elif m >= 93:
+        lines.append(f"GOOD ENOUGH, NOT TRANSPARENT: overall {m:.1f} - most viewers will not "
+                     "notice, but it is not indistinguishable from the source.")
+        if setting:
+            lines.append(f"  suggestion: for invisible losses try {suggest(setting, +1)}")
+    else:
+        lines.append(f"VISIBLE LOSSES LIKELY: overall {m:.1f} is below the usual 93 target.")
+        if setting:
+            lines.append(f"  suggestion: try {suggest(setting, +2)} (or more)")
+    if st["min"] < l1 - 5:
+        lines.append(f"  note: the minimum ({st['min']:.1f}) is far below the worst 1% - isolated "
+                     "moments (cuts, flashes); look at the worst frames listed above on screen.")
+    lines.append("  (VMAF 95 ~ indistinguishable from the source, 93 ~ 'good enough', < 2 points "
+                 "difference not visible, ~6 points just noticeable; VMAF is lenient with banding "
+                 "in dark scenes and with grain, especially on HDR material)")
+    return lines
+
+
+def vmaf_report(log, subsample, elapsed, setting=None):
     with open(log) as f:
         j = json.load(f)
     fr = [(x["metrics"]["vmaf"], x.get("frameNum", i * subsample)) for i, x in enumerate(j["frames"])]
+    if not fr:
+        print("VMAF: no frames scored")
+        return None
     v = sorted(x for x, _ in fr)
     k = max(1, len(v) // 100)
     mean = j.get("pooled_metrics", {}).get("vmaf", {}).get("mean", sum(v) / len(v))
     st = {"mean": mean, "min": v[0], "low1": sum(v[:k]) / k, "p5": v[len(v) // 20]}
-    print(f"VMAF ({len(v)} frames, {(time.time() - t0) / 60:.1f} min): mean {mean:.2f}  min {v[0]:.2f}  "
+    print(f"VMAF ({len(v)} frames, {elapsed / 60:.1f} min): mean {mean:.2f}  min {v[0]:.2f}  "
           f"1%low {st['low1']:.2f}  5% {st['p5']:.2f}")
     worst = sorted(fr)[:5]
     print("  worst frames (output time): " + ", ".join(
         f"{x:.1f}@{int(n / 24 // 60)}:{n / 24 % 60:04.1f}" for x, n in worst))
+    for line in assess(st, setting):
+        print(line)
     return st
+
+
+def inline_vmaf_ok(enc_ff, cwd):
+    """can the encoding ffmpeg measure VMAF in the same run? (loopback decoding: >= 7.1)"""
+    ver = ffmpeg_version(enc_ff)
+    if not (ver == "dev" or (ver is not None and ver >= (7, 1))):
+        return False
+    return " libvmaf " in out([enc_ff, "-hide_banner", "-filters"], cwd=cwd)
+
+
+def inline_vmaf_args(width, vidx, subsample, threads):
+    """second output of the encode run: decode the encoder's output again (-dec 0:0) and
+    compare it with the same kept source frames; log as plain vmaf.json in the cwd."""
+    model = "vmaf_4k_v0.6.1" if width >= 2560 else "vmaf_v0.6.1"
+    return ["-dec", "0:0", "-filter_complex",
+            f"[0:{vidx}]framestep=2,settb=1/24,setpts=N[r];[dec:0]settb=1/24,setpts=N[d];"
+            f"[d][r]libvmaf=model=version={model}:n_threads={threads}:n_subsample={subsample}"
+            f":shortest=1:log_fmt=json:log_path=vmaf.json", "-f", "null", "-"], model
 
 
 # ---------------------------------------------------------------- selfupdate
@@ -869,10 +980,10 @@ def auto_encoder(args, v, ten):
 
 def out_tag(args):
     if args.encoder == "amf":
-        return {"vbr": f"amfvbr{args.amf_bitrate}", "qvbr": f"amfqvbr{args.amf_q}"}.get(
-            args.amf_rc, f"amfq{args.amf_q}")
+        q = args.amf_q or "27"
+        return {"vbr": f"amfvbr{args.amf_bitrate}", "qvbr": f"amfqvbr{q}"}.get(args.amf_rc, f"amfq{q}")
     if args.encoder == "vaapi":
-        return f"vaapiq{args.vaapi_q}"
+        return f"vaapiq{args.vaapi_q or 27}"
     return f"x265crf{args.crf}"          # also for "auto" before it is resolved
 
 
@@ -895,7 +1006,8 @@ def vmafcheck(args, dst_default):
     res = []
     for o in outs:
         print(f"\n=== {o}")
-        r = vmaf_eval(args.input, o, w, args.duration, args.vmaf_subsample, os.cpu_count() or 4, args.start)
+        r = vmaf_eval(args.input, o, w, args.duration, args.vmaf_subsample, os.cpu_count() or 4, args.start,
+                      setting_from_name(o))
         if r is None:
             return 1
         res.append((o, os.path.getsize(o), r))
@@ -968,6 +1080,7 @@ amfq27, amfvbr3500, vaapiq27. The input is never overwritten.
   video:  every 2nd frame dropped, timing stretched by 25/24, re-encoded at
           24 fps; colour/HDR signalling taken over. Encoder default "auto":
           the AMD GPU (hevc_amf) when usable on Windows/WSL, else x265.
+          GPU QP default: 22 for Full HD and smaller, 27 for 4K.
   audio:  every track slowed down by 24/25 and re-encoded with its own codec,
           layout, sample rate and bitrate. Without --stretch/--no-stretch,
           pitchcheck on audio track 0 decides; if it is unclear, convert stops.
@@ -979,7 +1092,8 @@ examples:
   {me} convert ep.mkv --encoder amf --amf-q 25
   {me} convert ep.mkv --no-stretch            audio was sped up uncorrected
   {me} convert ep.mkv -n                      show the plan and commands only
-  {me} convert ep.mkv --start 900 --duration 180 --vmaf   3-minute test clip""")
+  {me} convert ep.mkv --start 900 --duration 180 --vmaf   3-minute test clip
+  {me} convert ep.mkv --vmaf                  with quality check and assessment""")
     cv.add_argument("input", metavar="FILE", help="the 50fps source file")
     g = cv.add_argument_group("output")
     g.add_argument("-o", "--output", metavar="OUT", help="output file (default FILE.24p.<tag>.mkv)")
@@ -1000,8 +1114,9 @@ examples:
     g.add_argument("--bufsize", type=int, default=0, metavar="KBIT", help="VBV buffer (default 2 x maxrate)")
     g.add_argument("--x265-params", default="", metavar="P", help="extra x265 parameters, a=b:c=d")
     g = cv.add_argument_group("AMD GPU (--encoder amf, Windows or WSL)")
-    g.add_argument("--amf-q", default="27", metavar="Q",
-                   help="constant QP, lower = better and larger (default 27 ~ size of x265 CRF 25)")
+    g.add_argument("--amf-q", default=None, metavar="Q",
+                   help="constant QP, lower = better and larger (default 22 for Full HD and smaller, "
+                        "27 for 4K)")
     g.add_argument("--amf-rc", choices=["cqp", "vbr", "qvbr"], default="cqp",
                    help="rate control: cqp (default, --amf-q), vbr (target --amf-bitrate, with VBAQ), "
                         "qvbr (not supported by all GPUs)")
@@ -1010,7 +1125,8 @@ examples:
                                                   "(default: found automatically)")
     g.add_argument("--amf-extra", default="", metavar="OPTS", help="extra ffmpeg options for hevc_amf")
     g = cv.add_argument_group("VA-API (--encoder vaapi, native Linux)")
-    g.add_argument("--vaapi-q", default="27", metavar="Q", help="constant QP (default 27)")
+    g.add_argument("--vaapi-q", default=None, metavar="Q",
+                   help="constant QP (default 22 for Full HD and smaller, 27 for 4K)")
     g.add_argument("--vaapi-device", default="/dev/dri/renderD128", metavar="DEV",
                    help="render device (default /dev/dri/renderD128)")
     g = cv.add_argument_group("audio")
@@ -1025,7 +1141,10 @@ examples:
     g.add_argument("--start", type=float, default=0, metavar="SEC",
                    help="convert from this input second on (subtitles/chapters are left out)")
     g.add_argument("--duration", type=float, default=0, metavar="SEC", help="convert only this many input seconds")
-    g.add_argument("--vmaf", action="store_true", help="afterwards measure VMAF against the original")
+    g.add_argument("--vmaf", action="store_true",
+                   help="measure VMAF against the original, with an assessment and a suggestion for "
+                        "the quality setting: inside the encode run if the encoding ffmpeg (>= 7.1) "
+                        "has libvmaf, else in a separate run afterwards")
     g.add_argument("--vmaf-subsample", type=int, default=5, metavar="N",
                    help="score every N-th frame (default 5; 1 = all, slower)")
     add_tools(cv)
@@ -1066,7 +1185,12 @@ VMAF (frame by frame against the original's kept frames; 4K model for
 sources >= 2560 px wide). Without -o every existing FILE.24p.*.mkv is
 measured and, if there are several, compared in a table (size, mean, min,
 worst 1%%, 5%% percentile). Per-frame values go to OUT.vmaf.json.
-Rule of thumb: mean >= 95 and worst 1%% >= 93 show no visible difference.
+Each result gets an assessment (more than needed / transparent / slight
+losses in hard scenes / visible losses likely) and, for outputs named by
+convert, a suggestion for the quality setting. Reference points: VMAF 95 is
+on average indistinguishable from the source, 93 the usual "good enough"
+target, differences below ~2 points are not visible, ~6 points is just
+noticeable.
 Needs an ffmpeg with libvmaf.
 
 examples:
@@ -1167,9 +1291,15 @@ examples:
     if args.encoder == "auto":
         args.encoder, why = auto_encoder(args, v, ten)
         print(f"encoder: auto -> {args.encoder} ({why})")
-        if not args.output:
-            dst = os.path.splitext(args.input)[0] + f".24p.{out_tag(args)}.mkv"
-            vtmp, atmp = dst + ".tmp-v.mkv", dst + ".tmp-a.mkv"
+    gpu_q = "22" if v["width"] < 2560 else "27"        # GPU QP default by resolution
+    if args.amf_q is None:
+        args.amf_q = gpu_q
+    if args.vaapi_q is None:
+        args.vaapi_q = gpu_q
+    if not args.output:
+        dst = os.path.splitext(args.input)[0] + f".24p.{out_tag(args)}.mkv"
+    vtmp, atmp = os.path.abspath(dst + ".tmp-v.mkv"), os.path.abspath(dst + ".tmp-a.mkv")
+    vin = os.path.abspath(args.input)
     if args.encoder == "x265" and "libx265" not in encoders:
         guidance(f"error: {FF} has no libx265 encoder.")
         sys.exit(2)
@@ -1187,7 +1317,7 @@ examples:
     vcwd = None
     if args.encoder == "amf":
         if IS_WIN:                                # native Windows: the ffmpeg in use is ffmpeg.exe
-            ffwin, inp, vout = FF, args.input, vtmp
+            ffwin, inp, vout = FF, vin, vtmp
         else:
             ffwin = find_ffwin(args.ffwin)
             if not ffwin:
@@ -1199,6 +1329,7 @@ examples:
             td = win_tempdir(os.path.realpath(ffwin))
             if td:
                 vtmp = os.path.join(td, f"mkv50to24.{os.getpid()}.tmp-v.mkv")
+                vcwd = td                     # writable for the Windows program (vmaf.json)
             inp, vout = winpath(args.input), winpath(vtmp)
         va, vdesc = amf_args(v, args, ten, ffwin, vcwd)
         print(f"video : keep every 2nd frame, x25/24 -> 24 fps, AMD hevc_amf {vdesc} ({ffwin})")
@@ -1213,16 +1344,33 @@ examples:
         print(f"video : keep every 2nd frame, x25/24 -> 24 fps, VA-API hevc_vaapi {vdesc} ({args.vaapi_device})")
         print(f"        {' '.join(va)}")
         vcmd = [FF, "-hide_banner", "-v", "warning", "-stats", "-nostdin", "-y"] + pre + seek + dur + \
-               ["-i", args.input, "-map", f"0:{v['index']}", "-an", "-sn", "-dn", "-map_chapters", "-1",
+               ["-i", vin, "-map", f"0:{v['index']}", "-an", "-sn", "-dn", "-map_chapters", "-1",
                 "-filter:v", f"{VF_24P},{upload}", "-enc_time_base:v", "demux"] + va + [vtmp]
     else:
         xp = x265_params(v, args)
         print(f"video : keep every 2nd frame, x25/24 -> 24 fps, x265 {args.preset} {pix}")
         print(f"        x265-params {xp}")
         vcmd = [FF, "-hide_banner", "-v", "warning", "-stats", "-nostdin", "-y"] + seek + dur + \
-               ["-i", args.input, "-map", f"0:{v['index']}", "-an", "-sn", "-dn", "-map_chapters", "-1",
+               ["-i", vin, "-map", f"0:{v['index']}", "-an", "-sn", "-dn", "-map_chapters", "-1",
                 "-filter:v", VF_24P, "-enc_time_base:v", "demux",
                 "-c:v", "libx265", "-preset", args.preset, "-pix_fmt", pix, "-x265-params", xp, vtmp]
+    # VMAF inside the encode run, if the encoding ffmpeg can do it
+    vmaf_inline = None
+    if args.vmaf:
+        enc_ff = vcmd[0]
+        if enc_ff != FF:                               # Windows ffmpeg.exe from WSL
+            can = vcwd not in (None, "/mnt/c") and inline_vmaf_ok(enc_ff, vcwd)
+        else:
+            vcwd = tempfile.mkdtemp(prefix="mkv50to24.")
+            can = inline_vmaf_ok(enc_ff, vcwd)
+        if can:
+            extra, model = inline_vmaf_args(v["width"], v["index"], args.vmaf_subsample, os.cpu_count() or 4)
+            vcmd += extra
+            vmaf_inline = os.path.join(vcwd, "vmaf.json")
+            print(f"quality: VMAF ({model}, every {args.vmaf_subsample}. frame) measured inside the encode run")
+        else:
+            print("quality: VMAF in a separate run after the encode (encoding ffmpeg has no libvmaf "
+                  "or is older than 7.1)")
     print(f"audio : {tempo_name}")
     aargs = []
     for i, s in enumerate(auds):
@@ -1265,6 +1413,10 @@ examples:
     if subprocess.run(vcmd, cwd=vcwd).returncode:
         sys.exit("ffmpeg (video) failed")
     tv = time.time() - tv
+    vmaf_log = None
+    if vmaf_inline and os.path.exists(vmaf_inline):
+        vmaf_log = dst + ".vmaf.json"
+        shutil.move(vmaf_inline, vmaf_log)
     print(f"mkvmerge -> {dst}")
     r = subprocess.run(mm)
     if r.returncode >= 2:                      # 1 = warnings only
@@ -1289,9 +1441,14 @@ examples:
     if d_in:
         print(f"  video {v2.get('avg_frame_rate')} fps; duration {d_in:.1f}s -> {d_out:.1f}s "
               f"(x{d_out / d_in:.4f}, expected x{25 / 24:.4f})")
-    if args.vmaf:
+    if vmaf_log:
+        print(f"\nVMAF (measured during the encode) -> {vmaf_log}")
+        vmaf_report(vmaf_log, args.vmaf_subsample, tv, setting_of(args))
+    elif args.vmaf:
+        if vmaf_inline:
+            print("note: the in-run VMAF log is missing - measuring separately")
         vmaf_eval(args.input, dst, v["width"], args.duration * 25 / 24 if args.duration else 0,
-                  args.vmaf_subsample, os.cpu_count() or 4, args.start)
+                  args.vmaf_subsample, os.cpu_count() or 4, args.start, setting_of(args))
     return 0
 
 
@@ -1299,7 +1456,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 5)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 6)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1365,8 +1522,10 @@ if __name__ == "__main__":
 #   transfer / matrix / range and HDR10 mastering-display and max-cll taken
 #   from ffprobe into x265-params, --x265-params for extras.
 #   --encoder amf: AMD GPU via hevc_amf of a Windows ffmpeg.exe, natively on
-#   Windows or from WSL2. Rate control --amf-rc cqp (default; --amf-q 27 ->
-#   qp_i q-2, qp_p q, qp_b q+2), vbr (vbr_peak, --amf-bitrate kbit/s, peak
+#   Windows or from WSL2. Rate control --amf-rc cqp (default; --amf-q Q ->
+#   qp_i q-2, qp_p q, qp_b q+2; default Q 22 for sources narrower than
+#   2560 px, i.e. Full HD and smaller, 27 for 4K - same defaults for
+#   --vaapi-q), vbr (vbr_peak, --amf-bitrate kbit/s, peak
 #   2.5x but <= 40 Mbit/s for HEVC level 5.1, with VBAQ) or qvbr (quality
 #   level --amf-q, limits 20M/40M). Use only options the build lists in
 #   "-h encoder=hevc_amf". Before the real run test-encode 3 frames of
@@ -1416,6 +1575,24 @@ if __name__ == "__main__":
 #   ':' and '\'), then moved to <output>.vmaf.json. Print mean, min, 1% low
 #   (mean of the worst 1%), 5% percentile and the 5 worst frames with
 #   output time. Skip with a note if ffmpeg has no libvmaf.
+#   convert --vmaf measures inside the encode run when the encoding ffmpeg
+#   (for AMF the Windows ffmpeg.exe) is >= 7.1 and has libvmaf: append to
+#   the encode command "-dec 0:0 -filter_complex [0:<v>]framestep=2,
+#   settb=1/24,setpts=N[r];[dec:0]settb=1/24,setpts=N[d];[d][r]libvmaf=...
+#   log_path=vmaf.json -f null -" with a writable temp dir as cwd (for the
+#   Windows program its %TEMP%) and absolute input/output paths; otherwise
+#   measure in a separate run afterwards.
+#   Every VMAF result gets an assessment and a suggestion: references
+#   (streaming industry): 95 ~ indistinguishable from the source, 93 ~
+#   "good enough", < 2 points not visible, ~6 points just noticeable.
+#   mean >= 97 and worst-1% >= 95: more than needed, suggest a 2 steps
+#   cheaper setting; mean >= 95 and worst-1% >= 93: transparent, keep;
+#   mean >= 95: mostly transparent, suggest 2 steps better; mean >= 93:
+#   good enough, not transparent, suggest 2 better; else visible losses
+#   likely, suggest 3 better. Steps: --crf/--amf-q/--vaapi-q +-2 (lower =
+#   better), --amf-bitrate x1.25. Note isolated outliers (min < worst-1% -
+#   5) and that VMAF is lenient with banding and grain on HDR. vmafcheck
+#   takes the setting from the output name (.24p.amfq22.mkv etc.).
 #
 # Prompt 5 (names, platforms, ffmpeg check):
 #   Default output name <input>.24p.<tag>.mkv with tag x265crf<crf>,
