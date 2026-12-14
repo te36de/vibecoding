@@ -2,6 +2,13 @@
 # ============================================================================
 # mkv50to24.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 10
+#   - Undo version 9: in-run VMAF works for AMF too (Goldfinger: all 158388
+#     frames scored, 11.2 min in total instead of ~17 with a separate run).
+#     The single "[hevc] VPS 0 does not exist" at the start is harmless (the
+#     first packet reaches the loopback decoder before the headers); a note
+#     says so. Keeps -header_insertion_mode idr / repeat-headers=1 (v8).
+#
 # Version 9
 #   - convert --vmaf with --encoder amf: VMAF is measured in a separate run
 #     after the encode again. In the AMF run the loopback decoder kept
@@ -164,7 +171,7 @@ try:
 except ImportError:
     np = None
 
-VERSION = 9
+VERSION = 10
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mkv50to24.py"
 FFMPEG_RELEASES = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases"
 MIN_FFMPEG = (9, 1)
@@ -677,6 +684,8 @@ def amf_args(v, args, ten, ffwin, cwd):
         rcv = [["-c:v", "hevc_amf", "-rc", "cqp", "-qp_i", str(max(0, q - 2)), "-qp_p", str(q)]]
         desc = f"CQP I/P {max(0, q - 2)}/{q}"
     core = ["-g", "96"]
+    if getattr(args, "vmaf", False) and "-header_insertion_mode" in hlp:
+        core += ["-header_insertion_mode", "idr"]   # in-band VPS/SPS/PPS for the in-run VMAF decoder
     core += ["-profile:v", "main10", "-pix_fmt", "p010le"] if ten else ["-pix_fmt", "nv12"]
     core += color_opts(v)
     optional = []                                 # least important last
@@ -1167,9 +1176,8 @@ examples:
     g.add_argument("--duration", type=float, default=0, metavar="SEC", help="convert only this many input seconds")
     g.add_argument("--vmaf", action="store_true",
                    help="measure VMAF against the original, with an assessment and a suggestion for "
-                        "the quality setting: for x265/VA-API inside the encode run if the encoding "
-                        "ffmpeg (>= 7.1) has libvmaf, for AMF (and otherwise) in a separate run "
-                        "afterwards")
+                        "the quality setting: inside the encode run if the encoding ffmpeg (>= 7.1) "
+                        "has libvmaf, else in a separate run afterwards")
     g.add_argument("--vmaf-subsample", type=int, default=5, metavar="N",
                    help="score every N-th frame (default 5; 1 = all, slower)")
     add_tools(cv)
@@ -1383,10 +1391,8 @@ examples:
     vmaf_inline = None
     if args.vmaf:
         enc_ff = vcmd[0]
-        if args.encoder == "amf":
-            # loopback decoding of hevc_amf output fails ("VPS 0 does not exist"):
-            # measure separately afterwards (AMF encodes are fast anyway)
-            can = False
+        if enc_ff != FF:                               # Windows ffmpeg.exe from WSL
+            can = vcwd not in (None, "/mnt/c") and inline_vmaf_ok(enc_ff, vcwd)
         else:
             vcwd = tempfile.mkdtemp(prefix="mkv50to24.")
             can = inline_vmaf_ok(enc_ff, vcwd)
@@ -1395,10 +1401,11 @@ examples:
             vcmd += extra
             vmaf_inline = os.path.join(vcwd, "vmaf.json")
             print(f"quality: VMAF ({model}, every {args.vmaf_subsample}. frame) measured inside the encode run")
+            print("note: a single '[hevc] VPS 0 does not exist' at the start of the encode is harmless "
+                  "(first packet before the headers)")
         else:
-            why = ("AMF output cannot be measured in-run" if args.encoder == "amf"
-                   else "encoding ffmpeg has no libvmaf or is older than 7.1")
-            print(f"quality: VMAF in a separate run after the encode ({why})")
+            print("quality: VMAF in a separate run after the encode (encoding ffmpeg has no libvmaf "
+                  "or is older than 7.1)")
     print(f"audio : {tempo_name}")
     aargs = []
     for i, s in enumerate(auds):
@@ -1484,7 +1491,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 9)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 10)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1603,19 +1610,18 @@ if __name__ == "__main__":
 #   ':' and '\'), then moved to <output>.vmaf.json. Print mean, min, 1% low
 #   (mean of the worst 1%), 5% percentile and the 5 worst frames with
 #   output time. Skip with a note if ffmpeg has no libvmaf.
-#   convert --vmaf measures inside the encode run for x265 and VA-API when
-#   the encoding ffmpeg is >= 7.1 and has libvmaf (not for AMF: the loopback
-#   decoder fails on hevc_amf output with "VPS 0 does not exist"; AMF is
-#   measured separately afterwards): append to
+#   convert --vmaf measures inside the encode run when the encoding ffmpeg
+#   (for AMF the Windows ffmpeg.exe) is >= 7.1 and has libvmaf: append to
 #   the encode command "-dec 0:0 -filter_complex [0:<v>]framestep=2,
 #   settb=1/24,setpts=N[r];[dec:0]settb=1/24,setpts=N[d];[d][r]libvmaf=...
 #   log_path=vmaf.json[vmaf] -map [vmaf] -f null -" (the label matters:
 #   an unlabelled complex-graph output would be attached to the first
 #   output file, the video encode) with a writable temp dir as cwd (for the
 #   Windows program its %TEMP%) and absolute input/output paths; otherwise
-#   measure in a separate run afterwards. For that in-run decoder x265 must
-#   repeat VPS/SPS/PPS in the stream (repeat-headers=1), because with MKV
-#   output they otherwise only go into the file header.
+#   measure in a separate run afterwards. For that in-run decoder the encoder
+#   repeats VPS/SPS/PPS in the stream (hevc_amf -header_insertion_mode idr,
+#   x265 repeat-headers=1); a single "VPS 0 does not exist" from the
+#   loopback decoder at the start is harmless (print a note saying so).
 #   Every VMAF result gets an assessment and a suggestion: references
 #   (streaming industry): 95 ~ indistinguishable from the source, 93 ~
 #   "good enough", < 2 points not visible, ~6 points just noticeable.
