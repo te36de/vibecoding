@@ -2,6 +2,20 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 28
+#   - ARD original versions ("Staffel N Originalversion", "... -
+#     (Originalversion)", e.g. Sherlock): download adds the original audio
+#     as first (default) audio track, before German. The OV is found via the
+#     item API (show id) and the series' grouping page: same title without
+#     the OV marker, else the same (Sxx/Eyy). Only its smallest stream is
+#     downloaded (ARD muxes the same ~128k AAC into all variants) and only
+#     its audio is used (video and the German subtitles are identical to the
+#     German version's); skipped with a warning if its duration differs by
+#     more than 2 s. ARD does not say which language: --ov-lang (default
+#     eng); --no-ov to leave it out.
+#   - Listing ARD series: OV items are no longer listed (only with
+#     --variants); the summary counts them. list-validate: Sherlock (6).
+#
 # Version 27
 #   - New command list-download-all INDEX_URL: list-download, then
 #     list-download-metadata only for the episodes this run downloaded (new
@@ -284,7 +298,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 27
+VERSION = 28
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1058,6 +1072,58 @@ def ard_widget_teasers(w):
     return ts
 
 
+ARD_OV_RE = re.compile(r"\s*-?\s*\(?\b(?:Originalversion|OV)\b\)?\s*$", re.I)
+_ard_groupings = {}
+
+
+def ard_grouping(gid):
+    """(grouping page JSON, [(widget, all its teasers)]) of an ARD series,
+    widgets itemsOfSeason first; cached per run"""
+    if gid not in _ard_groupings:
+        from concurrent.futures import ThreadPoolExecutor
+        j = json.loads(http_get(f"{ARD_API}/pages/ard/grouping/{gid}?seasoned=true&embedded=true"))
+        widgets = [w for w in j.get("widgets") or []
+                   if w.get("compilationType") in ("itemsOfSeason", "itemsOfShow")]
+        widgets.sort(key=lambda w: w.get("compilationType") != "itemsOfSeason")
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            lists = list(ex.map(ard_widget_teasers, widgets))
+        _ard_groupings[gid] = (j, list(zip(widgets, lists)))
+    return _ard_groupings[gid]
+
+
+def ard_is_ov(widget_title, title):
+    """ARD original version ("Staffel 1 Originalversion", "... - (Originalversion)")"""
+    return bool(re.search(r"\bOriginalversion\b", widget_title or "", re.I) or ARD_OV_RE.search(title or ""))
+
+
+def ard_ov_key(title):
+    """compare key of an episode title without the OV marker"""
+    return ard_slug(ARD_OV_RE.sub("", title or ""))
+
+
+def ard_ov_url(url, duration=None):
+    """URL of the ARD original version ("Originalversion") of an episode
+    URL, or None: same series (item API show.id), same title without the
+    OV marker, else the same (Sxx/Eyy) if that is unique"""
+    vid = video_key(url)
+    w = (json.loads(http_get(f"{ARD_API}/pages/ard/item/{vid}?embedded=true")).get("widgets") or [{}])[0]
+    title, gid = w.get("title") or "", (w.get("show") or {}).get("id")
+    if not gid or ard_is_ov("", title):
+        return None
+    _, wl = ard_grouping(gid)
+    ovs = [t for w2, ts in wl for t in ts if ard_is_ov(w2.get("title"), t.get("longTitle"))
+           and not ARD_VARIANT_TITLE_RE.search(ARD_OV_RE.sub("", t.get("longTitle") or ""))]
+    if not ovs:
+        return None
+    hit = [t for t in ovs if ard_ov_key(t.get("longTitle")) == ard_ov_key(title)]
+    m = ARD_SXEY_RE.search(title)
+    if not hit and m:
+        same = [t for t in ovs if (om := ARD_SXEY_RE.search(t.get("longTitle") or ""))
+                and om.groups() == m.groups()]
+        hit = same if len(same) == 1 else []
+    return f"{ARD}/video/{hit[0]['id']}" if hit else None
+
+
 def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
     """Episodes of an ARD series via the page-gateway API: the grouping page
     with seasoned=true has one widget per season (and per audio description
@@ -1073,15 +1139,11 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
             return None
         print(f"ard: series {ARD}{m.group(0)}", file=sys.stderr)
     show, gid = m.groups()
-    j = json.loads(http_get(f"{ARD_API}/pages/ard/grouping/{gid}?seasoned=true&embedded=true"))
-    widgets = [w for w in j.get("widgets") or []
-               if w.get("compilationType") in ("itemsOfSeason", "itemsOfShow")]
-    widgets.sort(key=lambda w: w.get("compilationType") != "itemsOfSeason")
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        lists = list(ex.map(ard_widget_teasers, widgets))
+    j, wl = ard_grouping(gid)
+    widgets, lists = [w for w, _ in wl], [ts for _, ts in wl]
 
     episodes, specials, seen = [], [], set()
-    skipped = {"variant": 0, "trailer": 0, "extra": 0, "duplicate": 0}
+    skipped = {"variant": 0, "trailer": 0, "extra": 0, "duplicate": 0, "ov": 0}
     n_seasons, dup = 0, set()
     for w, ts in zip(widgets, lists):
         wvariant = bool(ARD_VARIANT_TITLE_RE.search(w.get("title") or ""))
@@ -1094,6 +1156,9 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
             seen.add(tid)
             title = t.get("longTitle") or t.get("mediumTitle") or t.get("shortTitle") or ""
             kind = t.get("coreAssetType") or ""
+            if ard_is_ov(w.get("title"), title) and not variants:
+                skipped["ov"] += 1          # its audio is added by download (--no-ov)
+                continue
             if kind == "EXTRA_TRAILER" or (kind.startswith("EXTRA") and title.startswith("Trailer")):
                 if not trailers:
                     skipped["trailer"] += 1
@@ -1129,7 +1194,9 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
           f"{len(specials)} specials/extras; skipped {skipped['variant']} AD/DGS versions "
           f"(--variants), {skipped['trailer']} trailers (--trailers), "
           f"{skipped['extra']} extras (--extras)"
-          + (f", {skipped['duplicate']} duplicates" if skipped["duplicate"] else ""), file=sys.stderr)
+          + (f", {skipped['duplicate']} duplicates" if skipped["duplicate"] else "")
+          + (f"; {skipped['ov']} original versions (their audio is added by download, --no-ov)"
+             if skipped["ov"] else ""), file=sys.stderr)
     return [u for _, u in episodes] + specials
 
 
@@ -1299,6 +1366,16 @@ VALIDATE = {
     # long-running series: number = minimum count of episodes
     # (the short show URL is resolved via its "Zu den Staffeln" series link)
     "https://www.ardmediathek.de/inallerfreundschaft": 1155,
+    # 6 episodes; the 6 "Originalversion" items are not listed (their audio
+    # is added by download)
+    "https://www.ardmediathek.de/serie/sherlock/staffel-1/Y3JpZDovL3dkci5kZS9vbmUvc2hlcmxvY2s/1": [
+        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtMzZlNTVkYzUtZGM0Mi00MTRmLTg1MDEtYWZkN2Q4YmQ0YWI4",
+        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtOWU1ZDYxNDgtMWZkMC00NzhiLTlhM2MtNDFlMWJlMDhiY2Jk",
+        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtMmVhMzRkZjktYTBkOS00NjZiLThjMjgtY2U2MmZhNjUyMzc5",
+        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtM2UzOTRjYTgtYTc4ZS00YTAzLWJkZDMtYTNlNGQ4ZTA4Yzlj",
+        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtZTg5NTFiZDEtNDZmNC00ZTQ1LWIyN2MtMmZlNGI1NzE5MmFi",
+        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtMTNjYTA2ZjQtNGJiZS00ZTk0LWI1ZTgtYjBiMTQ1NjBjMTQz",
+    ],
     "https://www.zdf.de/james-bond-filme-collection-100": [
         "https://www.zdf.de/play/filme/james-bond-007---der-spion-der-mich-liebte-movie-100/james-bond-007---der-spion-der-mich-liebte-100",
         "https://www.zdf.de/play/filme/james-bond-007---im-geheimdienst-ihrer-majestaet-movie-100/james-bond-007---im-geheimdienst-ihrer-majestaet-102",
@@ -2104,10 +2181,22 @@ def download_one(url, a):
                 st.set_ep(url, file=out.name, downloaded=e.get("downloaded") or now_iso())
             return 0
 
+        # ARD original version: a separate video whose audio becomes the first track
+        ov_url = None
+        if "ardmediathek.de/" in (info.get("webpage_url") or url or "") and not getattr(a, "no_ov", False):
+            try:
+                ov_url = ard_ov_url(info.get("webpage_url") or url)
+            except Exception as e:
+                print(f"warning: original version lookup failed: {e}", file=sys.stderr)
+        ov_lang = getattr(a, "ov_lang", None) or "eng"
+
         print(f"title : {title}", file=sys.stderr)
         if season is not None and episode is not None:
             print(f"series: {series or '-'}  S{season:02d}E{episode:02d}", file=sys.stderr)
         print(f"video : {describe(video)}", file=sys.stderr)
+        if ov_url:
+            print(f"audio : [{ov_lang}] Originalversion  <- {ov_url} (audio only, --ov-lang, --no-ov)",
+                  file=sys.stderr)
         for t in tracks:
             print(f"audio : [{t['lang']}] {t['note'] or '-'}  <- {t['fmt'].get('format_id')}", file=sys.stderr)
         for s in subs:
@@ -2135,6 +2224,14 @@ def download_one(url, a):
 
         vpath = download(video, "video")
         apaths = [download(t["fmt"], f"audio{i}") for i, t in enumerate(tracks)]
+        if ov_url:
+            try:
+                p = download_ov_audio(ov_url, info.get("duration"), work)
+                tracks.insert(0, {"fmt": {}, "lang": ov_lang, "cls": 0,
+                                  "note": f"{LANG_NAME.get(ov_lang, ov_lang)} (Originalversion)"})
+                apaths.insert(0, p)
+            except Exception as e:
+                print(f"warning: original version not added: {e}", file=sys.stderr)
 
         # ---- subtitles (via yt-dlp: handles HLS subtitle playlists, headers, ...)
         def get_sub(key, ext, tag):
@@ -2254,6 +2351,31 @@ def download_one(url, a):
             tmp_root.rmdir()        # only succeeds if .tmp is empty
         except OSError:
             pass
+
+
+def download_ov_audio(ov_url, duration, work):
+    """download the smallest stream with audio of an ARD original version
+    (all variants carry the same AAC track) into work/ov.*; checks that its
+    duration matches the main video's"""
+    ov_json = work / "ov.json"
+    with open(ov_json, "wb") as fh:
+        run(["yt-dlp", "--encoding", "utf-8", "-J", "--no-playlist", ov_url], stdout=fh)
+    ov = json.loads(ov_json.read_text(encoding="utf-8"))
+    od = ov.get("duration")
+    if duration and od and abs(od - duration) > 2:
+        raise RuntimeError(f"duration {od:.0f}s differs from {duration:.0f}s")
+    fmts = [f for f in ov.get("formats") or [] if (f.get("acodec") or "none") != "none"]
+    if not fmts:
+        raise RuntimeError("no format with audio")
+    f = min(fmts, key=lambda f: (f.get("protocol", "").startswith("m3u8") is False,
+                                 num(f.get("height")) or 9999, num(f.get("tbr")) or 1e9))
+    print(f"audio : original version <- {f.get('format_id')} ({describe(f)})", file=sys.stderr)
+    run(["yt-dlp", "--load-info-json", str(ov_json), "-f", f["format_id"], "-N", "8",
+         "--no-write-subs", "--no-mtime", "-o", str(work / "ov.%(ext)s")])
+    hits = [p for p in work.glob("ov.*") if p.suffix not in (".json", ".part", ".ytdl")]
+    if len(hits) != 1:
+        raise RuntimeError(f"could not locate the download: {hits}")
+    return hits[0]
 
 
 # ---------------------------------------------------------------- mtvdl-convert
@@ -2632,6 +2754,10 @@ def main():
                        help="preferred video codec at equal resolution: hevc (default), avc1, "
                             "av01, vp9 or a vcodec prefix")
         p.add_argument("--max-height", type=int, help="limit video resolution, e.g. 1080")
+        p.add_argument("--ov-lang", default="eng",
+                       help="ARD: language of the original version's audio (default eng)")
+        p.add_argument("--no-ov", action="store_true",
+                       help="ARD: do not add the original version's audio")
         p.add_argument("--refresh", action="store_true",
                        help=f"ignore what {STATE_FILE} knows, ask yt-dlp again")
         p.add_argument("--keep", action="store_true", help="keep the temporary work directory")
@@ -2764,7 +2890,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 27)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 28)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2943,7 +3069,15 @@ if __name__ == "__main__":
 #   numbers from "(Sxx/Eyy)"; EXTRA_TRAILER only with --trailers, other
 #   EXTRA_* only with --extras, AD/DGS/OmU titles or AD season widgets only
 #   with --variants; list an episode with identical (Sxx/Eyy) and title only
-#   once. Must find all 1155 episodes of In aller Freundschaft.
+#   once. Original versions (widget "Staffel N Originalversion" or title
+#   "... - (Originalversion)", coreAssetType EXTRA_BONUS_CONTENT) are not
+#   listed (only with --variants): download of an ARD episode looks up its
+#   OV (pages/ard/item/<id> -> show.id = grouping id; OV teaser with the
+#   same title minus the OV marker, else the unique same (Sxx/Eyy)), takes
+#   the OV's lowest HLS variant with audio (same AAC in all variants), checks
+#   its duration (+-2 s), and muxes only its audio as the first, default
+#   track, language --ov-lang (default eng, ARD only says "ov"), title
+#   "English (Originalversion)"; --no-ov disables it; failures only warn. Must find all 1155 episodes of In aller Freundschaft.
 #   If the API fails, fall back to the older method:
 #   combine "yt-dlp --flat-playlist -J URL" with the
 #   /video/<show>/<slug>/<channel>/<id> links of the page and of all its
