@@ -2,6 +2,12 @@
 # ============================================================================
 # mkv50to24.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 11
+#   - x265 defaults from VMAF tests (x265opt.py): preset fast, CRF 21 for
+#     1080p and smaller, CRF 27 above (4K). --crf / --preset still override.
+#   - convert copies everything it prints (and the output of ffmpeg and
+#     mkvmerge) into <output>.log next to the output file.
+#
 # Version 10
 #   - Undo version 9: in-run VMAF works for AMF too (Goldfinger: all 158388
 #     frames scored, 11.2 min in total instead of ~17 with a separate run).
@@ -86,8 +92,8 @@
 #     is really 25p with doubled frames (24fps film/series with PAL speed-up)
 #     back to 24p at the original speed:
 #     video: every 2nd frame dropped (framestep=2, timestamps kept), time
-#     stretched by 25/24, re-encoded at 24 fps with x265 (default CRF 25,
-#     preset slow, no VBV cap), AMD GPU via hevc_amf (Windows ffmpeg, also
+#     stretched by 25/24, re-encoded at 24 fps with x265 (then default CRF
+#     25, preset slow, no VBV cap), AMD GPU via hevc_amf (Windows ffmpeg, also
 #     from WSL) or VA-API (native Linux); colour/HDR signalling carried over.
 #     audio: every track stretched with pitch preserved (Rubber Band R3
 #     engine via ffmpeg's rubberband filter, fallback atempo) and re-encoded
@@ -111,7 +117,8 @@ mkv50to24.py - convert 50fps video that is really 25p with doubled frames
             signalling taken over from the source) with
               --encoder auto   (default) amf if usable (Windows/WSL with
                                an AMD GPU), else x265
-              --encoder x265   libx265, CRF 25, preset slow, no VBV cap
+              --encoder x265   libx265, preset fast, CRF 21 (<= 1080p) /
+                               27 (above), no VBV cap
               --encoder amf    AMD GPU, hevc_amf - for Windows, natively
                                or from WSL2 (uses the Windows ffmpeg.exe)
               --encoder vaapi  AMD/Intel GPU via VA-API - for native Linux
@@ -129,8 +136,9 @@ mkv50to24.py - convert 50fps video that is really 25p with doubled frames
             VMAF (4K model for >= 2560 px) -> <output>.vmaf.json + summary.
             Command vmafcheck: only that, for existing outputs.
 
-Output: <input>.24p.x265crf25.mkv / .24p.amfq27.mkv / .24p.amfvbr<kbit>.mkv /
-.24p.vaapiq27.mkv (never overwrites the input; -o sets a name).
+Output: <input>.24p.x265crf21.mkv / .24p.amfq27.mkv / .24p.amfvbr<kbit>.mkv /
+.24p.vaapiq27.mkv (never overwrites the input; -o sets a name), and <output>.log with everything
+the conversion printed.
 
 Commands (always the first parameter):
   mkv50to24.py convert ep.mkv [options]     the conversion
@@ -154,6 +162,7 @@ phase that gives the same pictures whichever frame of a pair is kept.
 """
 import argparse
 import array
+import atexit
 import cmath
 import glob
 import json
@@ -164,6 +173,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 try:
@@ -171,7 +181,7 @@ try:
 except ImportError:
     np = None
 
-VERSION = 10
+VERSION = 11
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mkv50to24.py"
 FFMPEG_RELEASES = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases"
 MIN_FFMPEG = (9, 1)
@@ -923,6 +933,95 @@ def inline_vmaf_args(width, vidx, subsample, threads):
             "-map", "[vmaf]", "-f", "null", "-"], model       # labelled: unlabelled outputs go to output 0
 
 
+# ---------------------------------------------------------------- log file
+
+class Tee:
+    """copy everything written to stdout/stderr - by Python and by the ffmpeg/mkvmerge
+    child processes, which inherit the file descriptors - into a log file. Until the
+    file name is known the lines are kept in memory. Progress lines that ffmpeg
+    overwrites with \\r end up in the log only in their final form."""
+
+    def __init__(self):
+        self.lines, self.f, self.threads, self.saved = [], None, [], []
+        self.lock = threading.Lock()
+
+    def start(self):
+        for fd in (1, 2):
+            sys.stdout.flush()
+            sys.stderr.flush()
+            r, w = os.pipe()
+            orig = os.dup(fd)
+            os.dup2(w, fd)
+            os.close(w)
+            self.saved.append((fd, orig))
+            t = threading.Thread(target=self.pump, args=(r, orig), daemon=True)
+            t.start()
+            self.threads.append(t)
+        atexit.register(self.stop)
+
+    def pump(self, r, orig):
+        buf = b""
+        while True:
+            data = os.read(r, 65536)
+            if not data:
+                break
+            os.write(orig, data)
+            buf += data
+            while True:
+                i, j = buf.find(b"\n"), buf.find(b"\r")
+                if i < 0 and j < 0:
+                    break
+                if j >= 0 and (i < 0 or j < i):
+                    if buf[j + 1:j + 2] == b"\n":        # \r\n (Windows) = end of line
+                        buf = buf[:j] + buf[j + 1:]
+                        continue
+                    buf = buf[j + 1:]                   # overwritten progress line
+                    continue
+                self.add(buf[:i].decode("utf-8", "replace"))
+                buf = buf[i + 1:]
+        if buf:
+            self.add(buf.decode("utf-8", "replace"))
+        os.close(r)
+
+    def add(self, line):
+        with self.lock:
+            if self.f:
+                self.f.write(line + "\n")
+                self.f.flush()
+            else:
+                self.lines.append(line)
+
+    def to_file(self, path):
+        if not self.saved:
+            return
+        with self.lock:
+            try:
+                self.f = open(path, "w", encoding="utf-8")
+                self.f.write("\n".join(self.lines) + ("\n" if self.lines else ""))
+                self.lines = []
+            except OSError as e:
+                os.write(self.saved[-1][1], f"note: cannot write log {path}: {e}\n".encode())
+        print(f"log   : {path}")
+
+    def stop(self):
+        if not self.saved:
+            return
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for fd, orig in self.saved:              # closes the pipes' write ends ...
+            os.dup2(orig, fd)
+        for t in self.threads:                   # ... (children have exited) -> pumps end
+            t.join(timeout=5)
+        for _, orig in self.saved:
+            os.close(orig)
+        self.saved = []
+        if self.f:
+            self.f.close()
+
+
+TEE = Tee()
+
+
 # ---------------------------------------------------------------- selfupdate
 
 def selfupdate(assume_yes=False):
@@ -1017,7 +1116,7 @@ def out_tag(args):
         return {"vbr": f"amfvbr{args.amf_bitrate}", "qvbr": f"amfqvbr{q}"}.get(args.amf_rc, f"amfq{q}")
     if args.encoder == "vaapi":
         return f"vaapiq{args.vaapi_q or 27}"
-    return f"x265crf{args.crf}"          # also for "auto" before it is resolved
+    return f"x265crf{args.crf or 21}"    # also for "auto" before it is resolved
 
 
 COMMANDS = ("convert", "pitchcheck", "vmafcheck", "selfupdate")
@@ -1107,7 +1206,7 @@ Version {VERSION}.""")
                         usage=f"{me} convert FILE [options]",
                         description=f"""\
 Convert FILE (50 fps, really 25p with doubled frames) to 24p at the original
-speed and write FILE.24p.<tag>.mkv, tag = encoder + setting, e.g. x265crf25,
+speed and write FILE.24p.<tag>.mkv, tag = encoder + setting, e.g. x265crf21,
 amfq27, amfvbr3500, vaapiq27. The input is never overwritten.
 
   video:  every 2nd frame dropped, timing stretched by 25/24, re-encoded at
@@ -1139,8 +1238,12 @@ examples:
                         "or from WSL), ~35x faster, ~35%% larger at the same quality; "
                         "vaapi: AMD/Intel GPU on native Linux")
     g = cv.add_argument_group("x265 (--encoder x265)")
-    g.add_argument("--crf", default="25", help="quality, lower = better and larger (default 25)")
-    g.add_argument("--preset", default="slow", help="speed/efficiency preset (default slow)")
+    g.add_argument("--crf", default=None,
+                   help="quality, lower = better and larger (default 21 for 1080p and smaller, "
+                        "27 above; from VMAF tests: mean >= 95, 1%% low > 90)")
+    g.add_argument("--preset", default="fast",
+                   help="speed/efficiency preset (default fast: in VMAF tests the same quality "
+                        "per size as medium/slow within invisible margins, 2.5-3x faster than slow)")
     g.add_argument("--maxrate", type=int, default=0, metavar="KBIT",
                    help="VBV peak rate cap in kbit/s (default 0 = none; a broadcaster's streaming "
                         "cap like 4500 starves hard scenes)")
@@ -1273,6 +1376,10 @@ examples:
         sys.exit(f"error: {args.input}: no such file")
     if args.stretch and args.no_stretch:
         sys.exit("error: --stretch and --no-stretch exclude each other")
+    if args.command == "convert":
+        TEE.start()
+        print(f"mkv50to24.py version {VERSION} {time.strftime('%Y-%m-%d %H:%M:%S')}: "
+              + " ".join(sys.argv[1:]))
 
     mkvmerge = find_tools(args)
     check_ffmpeg(FF, "ffmpeg", args.ok, args.encoder == "amf")
@@ -1325,6 +1432,8 @@ examples:
         args.encoder, why = auto_encoder(args, v, ten)
         print(f"encoder: auto -> {args.encoder} ({why})")
     gpu_q = "22" if v["width"] < 2560 else "27"        # GPU QP default by resolution
+    if args.crf is None:                               # x265 CRF default by resolution
+        args.crf = "21" if v["width"] <= 1920 and v["height"] <= 1088 else "27"
     if args.amf_q is None:
         args.amf_q = gpu_q
     if args.vaapi_q is None:
@@ -1332,6 +1441,7 @@ examples:
     if not args.output:
         dst = os.path.splitext(args.input)[0] + f".24p.{out_tag(args)}.mkv"
     vtmp, atmp = os.path.abspath(dst + ".tmp-v.mkv"), os.path.abspath(dst + ".tmp-a.mkv")
+    TEE.to_file(os.path.splitext(dst)[0] + ".log")
     vin = os.path.abspath(args.input)
     if args.encoder == "x265" and "libx265" not in encoders:
         guidance(f"error: {FF} has no libx265 encoder.")
@@ -1491,7 +1601,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 10)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 11)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1542,6 +1652,12 @@ if __name__ == "__main__":
 #   - Never overwrite the input. -n/--dry-run prints the analysis and the
 #     exact ffmpeg/mkvmerge commands. A missing or unreadable input file
 #     gives a one-line error, not a traceback.
+#   - convert copies everything shown on stdout/stderr, including the output
+#     of the ffmpeg/mkvmerge child processes, into <output without .mkv>.log:
+#     redirect file descriptors 1 and 2 into pipes, one thread per pipe
+#     writes to the terminal and, line by line, to the log (ffmpeg progress
+#     lines overwritten with \r only in their final form); keep lines in
+#     memory until the output name is known; restore the descriptors at exit.
 #
 # Prompt 2 (video encoders):
 #   --encoder auto (default for convert): on Windows or in WSL use amf if a
@@ -1550,7 +1666,8 @@ if __name__ == "__main__":
 #   works; otherwise (and always on native Linux) x265. Print
 #   "encoder: auto -> <enc> (<reason>)" and name the output after the
 #   encoder actually used.
-#   --encoder x265: libx265, --crf 25, --preset slow, no VBV cap by
+#   --encoder x265: libx265, --preset fast, --crf default 21 for sources up
+#   to 1920x1088 and 27 above (from VMAF tests), no VBV cap by
 #   default (--maxrate/--bufsize optional: a broadcaster's streaming cap like
 #   4.5 Mbit/s starves hard scenes when re-encoding), keyint 96, min-keyint
 #   24, open-gop 0, 10-bit output for 10-bit sources, colour primaries /
