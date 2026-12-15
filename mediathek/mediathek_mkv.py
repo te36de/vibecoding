@@ -2,6 +2,14 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 27
+#   - New command list-download-all INDEX_URL: list-download, then
+#     list-download-metadata only for the episodes this run downloaded (new
+#     ones); "no new episodes" otherwise. Takes the list-download options.
+#   - mtvdl-convert: a trailing year in the directory name is ignored
+#     ("Ostfriesenkrimis.2017", "... (2017)", "_2017"), and no note is printed
+#     when the series found (e.g. from the tagline) equals the directory name.
+#
 # Version 26
 #   - Image download retry warnings name the file being written
 #     ("warning: Series.S02E03.Title-thumb (image): IncompleteRead(...)").
@@ -254,6 +262,9 @@ Usage:
                                                   run "list" on the built-in test pages
                                                   and compare with stored results
   mediathek_mkv.py list-download-metadata INDEX_URL [--force] [--dry-run]
+  mediathek_mkv.py list-download-all INDEX_URL [opts]
+                                                  list-download, then metadata for the
+                                                  episodes it downloaded
   mediathek_mkv.py download-metadata [URL] [--force] [--dry-run]
                                                   write Kodi .nfo + image files next to
                                                   where the MKV is/will be (no video)
@@ -273,7 +284,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 26
+VERSION = 27
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2231,6 +2242,8 @@ def download_one(url, a):
         if st:
             st.set_ep(url, file=out.name, downloaded=now_iso())
             st.log("downloaded", url=url, file=out.name)
+        if hasattr(a, "new_downloads"):
+            a.new_downloads.append(url)
         return 0
     finally:
         if a.keep:
@@ -2322,6 +2335,15 @@ def mtvdl_nfo(path):
     return f
 
 
+DIR_YEAR_RE = re.compile(r"[\s._-]*[(\[]?(?:19|20)\d\d[)\]]?$")
+
+
+def strip_dir_year(name):
+    """'Ostfriesenkrimis.2017' -> 'Ostfriesenkrimis' (the year helps scrapers,
+    but is not part of the series name); a name that is only a year stays"""
+    return DIR_YEAR_RE.sub("", name) or name
+
+
 def current_dir_name():
     """name of the current directory as the user sees it: $PWD (logical path,
     keeps the name of a symlink the shell went through) if it is the same
@@ -2366,7 +2388,7 @@ def mtvdl_convert(files, a):
                 print(f"warning: no {stem}.srt or {stem}.xml", file=sys.stderr)
         title = meta.get("title") or mtvdl_title_from_filename(stem)
         num = lambda k: int(meta[k]) if (meta.get(k) or "").isdigit() else None
-        dir_name = current_dir_name()
+        dir_name = strip_dir_year(current_dir_name())
         series, season, episode, ep_title = mtvdl_name(title, meta.get("tagline"),
                                                        num("season"), num("episode"), dir_name)
         if episode is None:            # try the file name too
@@ -2388,7 +2410,8 @@ def mtvdl_convert(files, a):
                 wide = not explicit
                 ep_title = episode_title(ep_title or "", series)
         if not split_dir_series(title, dir_name) and \
-                not split_dir_series(mtvdl_title_from_filename(stem), dir_name):
+                not split_dir_series(mtvdl_title_from_filename(stem), dir_name) and \
+                loose(series) != loose(dir_name):
             print(f"note: title does not start with the directory name {dir_name!r}", file=sys.stderr)
         # date of broadcast: .nfo <aired>, else the mtv_dl file name prefix
         dm = re.match(r"(\d{4}-\d{2}-\d{2})", meta.get("aired") or "") or re.match(r"(\d{4}-\d{2}-\d{2})", stem)
@@ -2579,6 +2602,8 @@ def download_many(urls, a):
                       f"not downloading again (--refresh to check)", file=sys.stderr)
                 ok += 1
                 continue
+        if a.dry_run and hasattr(a, "new_downloads"):
+            a.new_downloads.append(url)         # list-download-all --dry-run: would be new
         try:
             download_one(url, a)
             ok += 1
@@ -2600,7 +2625,7 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-validate,download,download-metadata,mtvdl-convert,selfupdate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-metadata,mtvdl-convert,selfupdate}")
 
     def dl_opts(p):
         p.add_argument("--prefer-codec", default="hevc",
@@ -2646,6 +2671,10 @@ def main():
                        help="write Kodi .nfo and image files for all videos of an index page")
     list_opts(p)
     meta_opts(p)
+    p = sub.add_parser("list-download-all",
+                       help="list-download, then Kodi metadata for the episodes it downloaded")
+    list_opts(p)
+    dl_opts(p)
     p = sub.add_parser("download-metadata",
                        help="write Kodi .nfo and image files for URL, or URLs from stdin")
     p.add_argument("url", nargs="?")
@@ -2670,7 +2699,8 @@ def main():
     a = ap.parse_args()
     a.output = getattr(a, "output", None)
     a.info_json = getattr(a, "info_json", None)
-    a.state = State() if a.cmd in ("list-download", "list-download-metadata", "list-title",
+    a.state = State() if a.cmd in ("list-download", "list-download-metadata", "list-download-all",
+                                   "list-title",
                                    "download", "download-metadata") else None
 
     if a.cmd == "list":
@@ -2691,6 +2721,19 @@ def main():
             a.state.update_series(a.index_url, urls)
             a.state.save()
         return download_many(urls, a)
+    if a.cmd == "list-download-all":
+        urls = index_play_urls(a.index_url, a.trailers, a.extras, a.variants)
+        if not a.dry_run:
+            a.state.update_series(a.index_url, urls)
+            a.state.save()
+        a.new_downloads = []
+        rc = download_many(urls, a)
+        if not a.new_downloads:
+            print("=== no new episodes, no metadata to write", file=sys.stderr)
+            return rc
+        print(f"=== metadata for {len(a.new_downloads)} new episode(s)", file=sys.stderr)
+        a.force = False
+        return max(rc, metadata_many(a.new_downloads, a, series_url=a.index_url))
     if a.cmd == "list-download-metadata":
         urls = index_play_urls(a.index_url, a.trailers, a.extras, a.variants)
         if not a.dry_run:
@@ -2721,7 +2764,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 26)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 27)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2749,6 +2792,11 @@ if __name__ == "__main__":
 #   failed. Must also work on Windows: call yt-dlp with --encoding utf-8 and
 #   read its output as UTF-8, set stdout/stderr errors="backslashreplace".
 #     download-metadata [URL]   (URLs from stdin without URL) and
+#     list-download-all INDEX_URL: list-download (same options), then
+#                               list-download-metadata for just the episodes
+#                               this run actually downloaded (with
+#                               --dry-run: those it would download); print
+#                               "no new episodes" if none.
 #     list-download-metadata INDEX_URL: no video, write Kodi files next to
 #                               where download puts the MKV (same name):
 #                               from "yt-dlp --print" of id, title,
@@ -2813,8 +2861,11 @@ if __name__ == "__main__":
 #                               -> S01E09, "Staffel N" -> season, season
 #                               default 1; if the title starts with the
 #                               current directory's name ($PWD if it is the
-#                               same directory, else the physical one; note
-#                               on stderr if it does not match; compared on
+#                               same directory, else the physical one;
+#                               without a trailing year: "Ostfriesenkrimis.
+#                               2017", "(2017)", "_2017" -> Ostfriesenkrimis;
+#                               note on stderr if neither the title starts
+#                               with it nor the series found equals it; compared on
 #                               lower-case letters/digits only), that name
 #                               ("_" -> " ") is the series and the rest the
 #                               episode title ("Diese Drombuschs-Der falsche
