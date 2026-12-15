@@ -2,6 +2,17 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 25
+#   - Image downloads retry truncated transfers (IncompleteRead), timeouts
+#     and server errors (4 tries, Content-Length checked).
+#   - download-metadata/list-download-metadata: a failed episode image no
+#     longer is just a warning: nothing is written for that episode (images
+#     of it removed, no .nfo, not recorded in .mediathek_mkv.json), it counts
+#     as failed in the final stats and the next run tries it again. Images
+#     missing on the server (HTTP 4xx) stay a warning. A failed series image
+#     also counts as failed; a newly written tvshow.nfo is then removed so
+#     the next run does the series level again.
+#
 # Version 24
 #   - ARD series are listed via the ARD page-gateway API (grouping page with
 #     seasoned=true: one widget per season, paged), so all seasons of long
@@ -258,7 +269,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 24
+VERSION = 25
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -269,6 +280,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -1691,10 +1703,30 @@ def ytdlp_meta(url):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
-def http_get_bytes(url):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read()
+def http_get_bytes(url, tries=4):
+    """download url; retries truncated transfers (IncompleteRead), timeouts
+    and server errors, but not 4xx"""
+    import http.client
+    import time
+    for n in range(1, tries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                data = r.read()
+                want = r.headers.get("Content-Length")
+                if want and want.isdigit() and len(data) < int(want):
+                    raise http.client.IncompleteRead(data, int(want) - len(data))
+                return data
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or n == tries:
+                raise
+            err = e
+        except (http.client.HTTPException, urllib.error.URLError, OSError) as e:
+            if n == tries:
+                raise
+            err = e
+        print(f"warning: {err}; retrying ({n}/{tries - 1})", file=sys.stderr)
+        time.sleep(2 * n)
 
 
 def pick_images(info):
@@ -1793,22 +1825,35 @@ def write_metadata(url, a, dest_dir=Path(".")):
     sub_el(root, "aired" if is_episode else "premiered", day)
     sub_el(root, "studio", studio)
     sub_el(root, "uniqueid", info.get("id"), type=(studio or "mediathek").lower(), default="true")
+    # images first: if one fails (after retries) nothing is written, the
+    # episode counts as failed and the next run tries again; a permanently
+    # missing image (HTTP 4xx) is only a warning
+    if is_episode:
+        images = [(land or port, "-thumb")] if land or port else []
+    else:
+        images = [(u, sfx) for u, sfx in ((port, "-poster"), (land, "-fanart")) if u]
+    made = []
+    for u, sfx in images:
+        try:
+            made.append(save_image(u, dest_dir / (stem + sfx)))
+        except urllib.error.HTTPError as e:
+            if e.code >= 500:
+                raise_images(made, url, e)
+            print(f"warning: image {u}: {e} (skipped)", file=sys.stderr)
+        except Exception as e:
+            raise_images(made, url, e)
     write_xml(nfo, root)
-    made = [nfo.name]
-    try:
-        if is_episode:
-            if land or port:
-                made.append(save_image(land or port, dest_dir / (stem + "-thumb")).name)
-        else:
-            if port:
-                made.append(save_image(port, dest_dir / (stem + "-poster")).name)
-            if land:
-                made.append(save_image(land, dest_dir / (stem + "-fanart")).name)
-    except Exception as e:
-        print(f"warning: image download failed for {url}: {e}", file=sys.stderr)
-    print("wrote: " + ", ".join(made))
+    print("wrote: " + ", ".join([nfo.name] + [m.name for m in made]))
     result["written"] = True
     return result
+
+
+def raise_images(made, url, e):
+    """remove the images written so far for this video and fail it"""
+    for m in made:
+        m.unlink(missing_ok=True)
+    raise RuntimeError(f"image download failed for {url}: {e}; nothing written, "
+                       f"try again later")
 
 
 def meta_tag(html, name):
@@ -1916,7 +1961,9 @@ def write_series(r, a, series_url, dest_dir=Path(".")):
               f"poster: {'series' if si.get('poster') else 'episode' if poster else '-'})")
         return
     made = []
+    new_tv = False
     if not tv.exists() or renew:
+        new_tv = not tv.exists()
         t = ET.Element("tvshow")
         sub_el(t, "title", title)
         sub_el(t, "plot", si.get("plot"))
@@ -1931,7 +1978,12 @@ def write_series(r, a, series_url, dest_dir=Path(".")):
                     o.unlink()
                 made.append(save_image(url, dest_dir / base).name)
     except Exception as e:
-        print(f"warning: series image download failed: {e}", file=sys.stderr)
+        if new_tv:                      # no tvshow.nfo: the next run does the series again
+            tv.unlink(missing_ok=True)
+            made.remove(tv.name)
+        if made:
+            print("wrote: " + ", ".join(made))
+        raise RuntimeError(f"series image download failed: {e}")
     if made:
         print("wrote: " + ", ".join(made))
 
@@ -2665,7 +2717,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 23)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 25)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2711,6 +2763,12 @@ if __name__ == "__main__":
 #                               Images: largest 16:9 and largest portrait-like
 #                               (width/height or ZDF ?layout=WxH), keep JPEG
 #                               and PNG, convert others with ffmpeg to JPEG.
+#                               Retry truncated/timed-out/5xx image downloads
+#                               (4 tries). Download images before writing the
+#                               .nfo; if one still fails, remove this video's
+#                               images, write nothing, count it as failed (and
+#                               don't record it in the state file) so the next
+#                               run retries; HTTP 4xx images only a warning.
 #                               Skip existing .nfo unless --force; --dry-run.
 #                               Series level (once per run, after the first
 #                               episode): tvshow.nfo (title, plot, studio),
@@ -2730,7 +2788,9 @@ if __name__ == "__main__":
 #                               ARD og:image /img?url=<image service> with
 #                               w=1920; ARTE og:image. Fall back to episode
 #                               images. Write if missing, with --force, or
-#                               when tvshow.nfo is ours without <plot>.
+#                               when tvshow.nfo is ours without <plot>. A
+#                               failed series image counts as failed and
+#                               removes a tvshow.nfo written in this run.
 #     mtvdl-convert FILE.mp4 ...  convert mtv_dl downloads for Kodi; reject
 #                               arguments that are not plain file names in
 #                               the current directory. Per X.mp4 use X.srt,
