@@ -2,6 +2,10 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 26
+#   - Image download retry warnings name the file being written
+#     ("warning: Series.S02E03.Title-thumb (image): IncompleteRead(...)").
+#
 # Version 25
 #   - Image downloads retry truncated transfers (IncompleteRead), timeouts
 #     and server errors (4 tries, Content-Length checked).
@@ -269,7 +273,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 25
+VERSION = 26
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1703,9 +1707,9 @@ def ytdlp_meta(url):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
-def http_get_bytes(url, tries=4):
+def http_get_bytes(url, tries=4, what=None):
     """download url; retries truncated transfers (IncompleteRead), timeouts
-    and server errors, but not 4xx"""
+    and server errors, but not 4xx. what: name for the warnings (file)"""
     import http.client
     import time
     for n in range(1, tries + 1):
@@ -1725,7 +1729,7 @@ def http_get_bytes(url, tries=4):
             if n == tries:
                 raise
             err = e
-        print(f"warning: {err}; retrying ({n}/{tries - 1})", file=sys.stderr)
+        print(f"warning: {what or url}: {err}; retrying ({n}/{tries - 1})", file=sys.stderr)
         time.sleep(2 * n)
 
 
@@ -1749,7 +1753,7 @@ def pick_images(info):
 
 def save_image(url, base):
     """download url to base + .jpg/.png (webp etc. converted to jpg by ffmpeg)"""
-    data = http_get_bytes(url)
+    data = http_get_bytes(url, what=Path(str(base)).name + " (image)")
     if data[:3] == b"\xff\xd8\xff":
         path = Path(str(base) + ".jpg")
         path.write_bytes(data)
@@ -2717,7 +2721,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 25)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 26)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -2764,7 +2768,8 @@ if __name__ == "__main__":
 #                               (width/height or ZDF ?layout=WxH), keep JPEG
 #                               and PNG, convert others with ffmpeg to JPEG.
 #                               Retry truncated/timed-out/5xx image downloads
-#                               (4 tries). Download images before writing the
+#                               (4 tries; the warning names the target file).
+#                               Download images before writing the
 #                               .nfo; if one still fails, remove this video's
 #                               images, write nothing, count it as failed (and
 #                               don't record it in the state file) so the next
