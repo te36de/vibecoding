@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+# ============================================================================
+# x265opt.py -- CHANGELOG
+# ----------------------------------------------------------------------------
+# Version 1
+#   - First version. Finds, per x265 preset (veryfast..slow), the highest
+#     CRF whose re-encode is still visually indistinguishable from the
+#     original (VMAF mean >= 95 and 1% low > 90 over 4 one-minute segments
+#     at 20/40/60/80% of the runtime). 50 fps input is re-encoded at 25 fps
+#     with framestep=2. Final table: CRF, VMAF, size vs. the original's
+#     same segments, encode speed (content time / encode time).
+#   - Results are cached in <input>.x265opt.json, so an interrupted run
+#     continues where it stopped. Command selfupdate.
+# ============================================================================
+"""
+x265opt.py - find the best x265 settings for re-encoding a video.
+
+For each preset (veryfast, faster, fast, medium, slow) find the highest CRF
+whose result is still "indistinguishable" from the original by VMAF:
+mean >= 95 and 1% low (average of the worst 1% of frames) > 90.
+
+  segments  4 x 1 min at 20/40/60/80% of the runtime (avoids titles and
+            credits), copied from the original without re-encoding; they
+            are both the encode source and the VMAF reference
+  50 fps    re-encoded at 25 fps with framestep=2 (doubled 25p), VMAF
+            against the same kept frames; other rates are kept
+  search    binary search over integer CRF (16..34) for the first preset,
+            then stepping from the previous preset's result
+  VMAF      vmaf_v0.6.1, 4K model from 2560 px wide; every frame
+  size      re-encoded bytes vs. the original's bytes of the same segments
+  speed     content time / encode wall time (1 min encoded in 1 min = 1.0)
+
+Commands:
+  x265opt.py input.mkv [options]
+  x265opt.py selfupdate [--yes]
+
+Interrupted runs continue from the cache <input>.x265opt.json (--fresh
+ignores it). Full log of every trial: <input>.x265opt.log.
+
+Needs ffmpeg/ffprobe with libx265 and libvmaf (looked for in
+/usr/local/ffmpeg/bin, then PATH); Python standard library only.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = 1
+UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/x265opt.py"
+PRESETS = ["veryfast", "faster", "fast", "medium", "slow"]
+ALL_PRESETS = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium",
+               "slow", "slower", "veryslow", "placebo"]
+
+FF = FP = None
+LOG = None
+
+# ffprobe colour names -> x265
+PRIM = {"bt709": "bt709", "bt2020": "bt2020", "bt470bg": "bt470bg", "smpte170m": "smpte170m"}
+TRC = {"bt709": "bt709", "arib-std-b67": "arib-std-b67", "smpte2084": "smpte2084",
+       "bt2020-10": "bt2020-10", "smpte170m": "smpte170m", "bt470bg": "bt470bg"}
+MAT = {"bt709": "bt709", "bt2020nc": "bt2020nc", "bt470bg": "bt470bg", "smpte170m": "smpte170m"}
+
+
+def out(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kw).stdout
+
+
+def log(msg="", end="\n"):
+    print(msg, end=end, flush=True)
+    if LOG and end == "\n":
+        LOG.write(msg + "\n")
+        LOG.flush()
+
+
+def exe(dirname, name):
+    for n in (name, name + ".exe"):
+        p = os.path.join(dirname, n)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def find_tools(arg):
+    global FF, FP
+    d = arg or "/usr/local/ffmpeg/bin"
+    FF = exe(d, "ffmpeg") or shutil.which("ffmpeg")
+    FP = exe(d, "ffprobe") or shutil.which("ffprobe")
+    if not FF or not FP:
+        sys.exit("error: ffmpeg/ffprobe not found (looked in %s and PATH)" % d)
+    if " libvmaf " not in out([FF, "-hide_banner", "-filters"]):
+        sys.exit(f"error: {FF} has no libvmaf filter (static builds from "
+                 "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases have it; "
+                 "Gentoo: USE=vmaf for media-video/ffmpeg)")
+    if "libx265" not in out([FF, "-hide_banner", "-encoders"]):
+        sys.exit(f"error: {FF} has no libx265 encoder")
+
+
+def probe(path, extra=()):
+    r = subprocess.run([FP, "-v", "error", "-show_streams", "-show_format", *extra,
+                        "-of", "json", path], capture_output=True, text=True, errors="replace")
+    try:
+        j = json.loads(r.stdout or "{}")
+    except ValueError:
+        j = {}
+    if "streams" not in j:
+        sys.exit(f"error: ffprobe cannot read {path}: " + (r.stderr.strip().splitlines() or ["?"])[-1])
+    return j
+
+
+def rate(s):
+    n, d = (s.split("/") + ["1"])[:2]
+    return float(n) / float(d) if float(d) else 0.0
+
+
+def x265_params(v, crf, fps, extra):
+    k = max(1, round(fps))
+    p = ["log-level=error", f"crf={crf}", f"keyint={4 * k}", f"min-keyint={k}", "open-gop=0"]
+    if v.get("color_primaries") in PRIM:
+        p.append(f"colorprim={PRIM[v['color_primaries']]}")
+    if v.get("color_transfer") in TRC:
+        p.append(f"transfer={TRC[v['color_transfer']]}")
+    if v.get("color_space") in MAT:
+        p.append(f"colormatrix={MAT[v['color_space']]}")
+    if v.get("color_range") in ("tv", "pc"):
+        p.append(f"range={'limited' if v['color_range'] == 'tv' else 'full'}")
+    for sd in v.get("side_data_list", []):       # HDR10 static metadata, if present
+        if sd.get("side_data_type") == "Mastering display metadata":
+            def r(x):
+                n, d = (x.split("/") + ["1"])[:2]
+                return float(n) / float(d)
+            try:
+                g = lambda key, m: round(r(sd[key]) * m)
+                p.append("master-display=" +
+                         f"G({g('green_x', 50000)},{g('green_y', 50000)})"
+                         f"B({g('blue_x', 50000)},{g('blue_y', 50000)})"
+                         f"R({g('red_x', 50000)},{g('red_y', 50000)})"
+                         f"WP({g('white_point_x', 50000)},{g('white_point_y', 50000)})"
+                         f"L({g('max_luminance', 10000)},{g('min_luminance', 10000)})")
+                p.append("hdr10=1")
+            except (KeyError, ValueError, ZeroDivisionError):
+                pass
+        if sd.get("side_data_type") == "Content light level metadata":
+            p.append(f"max-cll={sd.get('max_content', 0)},{sd.get('max_average', 0)}")
+    if extra:
+        p.append(extra)
+    return ":".join(p)
+
+
+def color_opts(v):
+    a = []
+    for opt, key in (("-color_primaries", "color_primaries"), ("-color_trc", "color_transfer"),
+                     ("-colorspace", "color_space"), ("-color_range", "color_range")):
+        if v.get(key) and v[key] != "unknown":
+            a += [opt, v[key]]
+    return a
+
+
+def hms(s):
+    s = int(round(s))
+    return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+# ---------------------------------------------------------------- the measurement
+
+class Job:
+    def __init__(self, args, inp, v, dur):
+        self.args, self.inp, self.v = args, inp, v
+        self.fps = rate(v.get("avg_frame_rate") or "0") or rate(v.get("r_frame_rate") or "0")
+        self.is50 = abs(self.fps - 50) < 0.6
+        self.out_fps = self.fps / 2 if self.is50 else self.fps
+        self.ten = "10" in (v.get("pix_fmt") or "") or "12" in (v.get("pix_fmt") or "")
+        self.width = int(v.get("width") or 0)
+        self.model = "vmaf_4k_v0.6.1" if self.width >= 2560 else "vmaf_v0.6.1"
+        n = args.segments
+        self.seglen = min(args.seglen, dur / (n + 1))
+        self.starts = [dur * (i + 1) / (n + 1) - self.seglen / 2 for i in range(n)]
+        self.tdir = args.tmpdir or tempfile.mkdtemp(
+            prefix=".x265opt.", dir=os.path.dirname(os.path.abspath(inp)))
+        os.makedirs(self.tdir, exist_ok=True)
+        self.segs = []        # (path, seconds, bytes)
+
+    def extract(self):
+        log(f"segments: {len(self.starts)} x {self.seglen:.0f} s at " +
+            ", ".join(hms(s) for s in self.starts) + " (copied, no re-encode)")
+        for i, st in enumerate(self.starts):
+            p = os.path.join(self.tdir, f"seg{i}.mkv")
+            r = subprocess.run([FF, "-hide_banner", "-v", "error", "-y", "-ss", f"{st:.3f}",
+                                "-i", self.inp, "-t", f"{self.seglen:.3f}", "-map",
+                                f"0:{self.v['index']}", "-c", "copy", "-an", "-sn", "-dn",
+                                "-map_chapters", "-1", "-map_metadata", "-1", p],
+                               capture_output=True, text=True, errors="replace")
+            if r.returncode or not os.path.exists(p):
+                sys.exit(f"error: cannot extract segment {i}: {r.stderr.strip()[-300:]}")
+            d = float(probe(p)["format"].get("duration") or self.seglen)
+            self.segs.append((p, d, os.path.getsize(p)))
+        self.orig_bytes = sum(b for _, _, b in self.segs)
+        self.content = sum(d for _, d, _ in self.segs)
+        log(f"original segments: {self.content:.0f} s, {self.orig_bytes / 1e6:.1f} MB "
+            f"({self.orig_bytes * 8 / self.content / 1e6:.2f} Mbit/s)")
+
+    def key(self):
+        a = self.args
+        return {"input": os.path.basename(self.inp), "size": os.path.getsize(self.inp),
+                "starts": [round(s, 2) for s in self.starts], "seglen": round(self.seglen, 2),
+                "x265_params": a.x265_params or "", "subsample": a.subsample, "version": 1}
+
+    def encode(self, preset, crf, i):
+        src = self.segs[i][0]
+        dst = os.path.join(self.tdir, f"enc{i}.{preset}.crf{crf:g}.mkv")
+        vf = ["-vf", "framestep=2"] if self.is50 else []
+        pix = "yuv420p10le" if self.ten else "yuv420p"
+        cmd = [FF, "-hide_banner", "-v", "error", "-nostdin", "-y", "-i", src, "-map", "0:v:0",
+               *vf, "-c:v", "libx265", "-preset", preset, "-pix_fmt", pix,
+               "-x265-params", x265_params(self.v, crf, self.out_fps, self.args.x265_params),
+               *color_opts(self.v), "-an", "-sn", dst]
+        t0 = time.time()
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        el = time.time() - t0
+        if r.returncode:
+            sys.exit(f"error: x265 encode failed: {r.stderr.strip()[-500:]}\n  {' '.join(cmd)}")
+        return dst, el
+
+    def vmaf(self, dst, i):
+        src = self.segs[i][0]
+        tb = f"settb=1/{round(self.out_fps * 1000)},setpts=N*1000"   # frame-by-frame pairing
+        ref = ("framestep=2," if self.is50 else "") + tb
+        lavfi = (f"[0:v:0]{tb}[d];[1:v:0]{ref}[r];[d][r]libvmaf=model=version={self.model}"
+                 f":n_threads={os.cpu_count() or 4}:n_subsample={self.args.subsample}"
+                 f":shortest=1:log_fmt=json:log_path=vmaf.json")
+        r = subprocess.run([FF, "-hide_banner", "-v", "error", "-nostdin", "-i", dst, "-i", src,
+                            "-lavfi", lavfi, "-f", "null", "-"],
+                           capture_output=True, text=True, errors="replace", cwd=self.tdir)
+        jf = os.path.join(self.tdir, "vmaf.json")
+        if r.returncode or not os.path.exists(jf):
+            sys.exit(f"error: VMAF failed: {r.stderr.strip()[-500:]}")
+        with open(jf) as f:
+            fr = [x["metrics"]["vmaf"] for x in json.load(f)["frames"]]
+        os.remove(jf)
+        return fr
+
+    def trial(self, preset, crf):
+        """encode + VMAF of all segments -> dict with mean, low1, bytes, enc seconds."""
+        scores, nbytes, enc = [], 0, 0.0
+        for i in range(len(self.segs)):
+            log(f"\r  {preset:8s} crf {crf:<4g} segment {i + 1}/{len(self.segs)} encoding ...  ", end="")
+            dst, el = self.encode(preset, crf, i)
+            enc += el
+            nbytes += os.path.getsize(dst)
+            log(f"\r  {preset:8s} crf {crf:<4g} segment {i + 1}/{len(self.segs)} VMAF ...      ", end="")
+            scores += self.vmaf(dst, i)
+            os.remove(dst)
+        print("\r" + " " * 60 + "\r", end="")
+        s = sorted(scores)
+        k = max(1, len(s) // 100)
+        return {"mean": sum(s) / len(s), "low1": sum(s[:k]) / k, "min": s[0], "frames": len(s),
+                "bytes": nbytes, "enc": enc}
+
+
+def passes(r, a):
+    return r["mean"] >= a.mean and r["low1"] > a.low
+
+
+def line(preset, crf, r, orig, content):
+    return (f"{preset:9s} crf {crf:<4g} VMAF {r['mean']:6.2f}  1%low {r['low1']:6.2f}  "
+            f"size {100 * r['bytes'] / orig:5.1f}% (saved {100 - 100 * r['bytes'] / orig:5.1f}%)  "
+            f"speed {content / r['enc']:5.2f}x")
+
+
+def search(job, cache, a):
+    results = {}
+    lo, hi = a.crf_min, a.crf_max
+
+    def get(preset, crf):
+        k = f"{preset}/{crf:g}"
+        if k in cache["trials"]:
+            r = cache["trials"][k]
+            tag = "(cached)"
+        else:
+            r = job.trial(preset, crf)
+            cache["trials"][k] = r
+            save_cache(a.cache, cache)
+            tag = ""
+        log(f"  {line(preset, crf, r, job.orig_bytes, job.content)}  "
+            f"{'ok' if passes(r, a) else 'FAIL'} {tag}")
+        return r
+
+    prev = None
+    for preset in a.presets:
+        log(f"\n{preset}:")
+        tried = {}
+        if prev is None:                    # binary search: highest passing CRF in [lo, hi]
+            l, h, best = lo, hi, None
+            while l <= h:
+                m = (l + h) // 2
+                tried[m] = get(preset, m)
+                if passes(tried[m], a):
+                    best, l = m, m + 1
+                else:
+                    h = m - 1
+        else:                               # step from the previous preset's answer
+            c = min(max(prev, lo), hi)
+            tried[c] = get(preset, c)
+            if passes(tried[c], a):
+                while c < hi:
+                    tried[c + 1] = get(preset, c + 1)
+                    if not passes(tried[c + 1], a):
+                        break
+                    c += 1
+                best = c
+            else:
+                best = None
+                while c > lo:
+                    c -= 1
+                    tried[c] = get(preset, c)
+                    if passes(tried[c], a):
+                        best = c
+                        break
+        if best is None:
+            results[preset] = (None, tried[lo] if lo in tried else None)
+            log(f"  -> {preset}: even CRF {lo} does not reach the target")
+        else:
+            results[preset] = (best, tried[best])
+            note = " (upper limit of the search, may go higher)" if best == hi else ""
+            log(f"  -> {preset}: CRF {best}{note}")
+            prev = best
+    return results
+
+
+def load_cache(path, key, fresh):
+    if not fresh and os.path.exists(path):
+        try:
+            with open(path) as f:
+                c = json.load(f)
+            if c.get("key") == key:
+                return c
+            log(f"note: {path} is for other settings/segments, starting over")
+        except (OSError, ValueError):
+            pass
+    return {"key": key, "trials": {}}
+
+
+def save_cache(path, cache):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cache, f, indent=1)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- selfupdate
+
+def selfupdate(assume_yes=False):
+    """compare with the version on GitHub; after approval replace this file"""
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(UPDATE_URL, timeout=30) as r:
+            new = r.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        print(f"selfupdate: cannot fetch {UPDATE_URL}: HTTP {e.code}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"selfupdate: cannot fetch {UPDATE_URL}: {e}", file=sys.stderr)
+        return 1
+    m = re.search(r"^VERSION = (\d+)", new, re.M)
+    if not m:
+        print("selfupdate: no VERSION found in the GitHub file, not updating", file=sys.stderr)
+        return 1
+    remote = int(m.group(1))
+    if remote == VERSION:
+        print(f"ok: version {VERSION} is the latest")
+        return 0
+    if remote < VERSION:
+        print(f"ok: running version {VERSION} is newer than GitHub's version {remote}")
+        return 0
+    print(f"version {remote} is available (running {VERSION}). Changes:")
+    for v in range(remote, VERSION, -1):
+        cm = re.search(r"^# Version %d\n(.*?)(?=^# Version \d+\n|^# =+)" % v, new, re.M | re.S)
+        if cm:
+            print(f"  Version {v}:")
+            for ln in cm.group(1).splitlines():
+                if ln.strip("# "):
+                    print("  " + ln[1:].rstrip())
+    try:
+        compile(new, UPDATE_URL, "exec")
+    except SyntaxError as e:
+        print(f"selfupdate: downloaded file does not compile ({e}), not updating", file=sys.stderr)
+        return 1
+    me = os.path.realpath(__file__)
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            print("selfupdate: no terminal to ask for approval; run with --yes", file=sys.stderr)
+            return 1
+        if input(f"Replace {me} with version {remote}? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("not updated")
+            return 0
+    backup = me + f".v{VERSION}"
+    tmp = os.path.join(os.path.dirname(me), "." + os.path.basename(me) + ".new")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(new)
+    os.chmod(tmp, os.stat(me).st_mode)
+    shutil.copy2(me, backup)
+    os.replace(tmp, me)
+    print(f"updated {me} to version {remote} (previous version kept as {os.path.basename(backup)})")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    global LOG
+    me = os.path.basename(sys.argv[0])
+    if len(sys.argv) > 1 and sys.argv[1] == "selfupdate" and not os.path.exists("selfupdate"):
+        sp = argparse.ArgumentParser(prog=f"{me} selfupdate",
+                                     description="update this script from GitHub")
+        sp.add_argument("--yes", "-y", action="store_true", help="replace without asking")
+        return selfupdate(sp.parse_args(sys.argv[2:]).yes)
+
+    RF = argparse.RawDescriptionHelpFormatter
+    ap = argparse.ArgumentParser(
+        prog=me, formatter_class=RF,
+        description=__doc__.split("\n", 2)[2].split("Needs ffmpeg")[0].rstrip(),
+        epilog=f"""examples:
+  {me} film.mkv                        all five presets, default target
+  {me} film.mkv --presets medium,slow  only these
+  {me} film.mkv --mean 93 --low 88     "good enough" instead of indistinguishable
+  {me} selfupdate                      update from GitHub
+
+version {VERSION}""")
+    ap.add_argument("input", help="video file (mkv, mp4, ts, ...)")
+    g = ap.add_argument_group("target quality")
+    g.add_argument("--mean", type=float, default=95.0, metavar="V",
+                   help="minimum VMAF mean (default 95: indistinguishable on average)")
+    g.add_argument("--low", type=float, default=90.0, metavar="V",
+                   help="the 1%% low must be above this (default 90: no visible dips in hard scenes)")
+    g = ap.add_argument_group("search")
+    g.add_argument("--presets", default=",".join(PRESETS),
+                   help="comma-separated x265 presets (default %(default)s)")
+    g.add_argument("--crf-min", type=int, default=16, help="lowest CRF tried (default 16)")
+    g.add_argument("--crf-max", type=int, default=34, help="highest CRF tried (default 34)")
+    g.add_argument("--x265-params", default="", metavar="P",
+                   help="extra x265 parameters for all encodes, e.g. 'aq-mode=3' or 'tune=grain'")
+    g = ap.add_argument_group("segments and VMAF")
+    g.add_argument("--segments", type=int, default=4, help="number of segments (default 4)")
+    g.add_argument("--seglen", type=float, default=60, metavar="S",
+                   help="length of each segment in seconds (default 60)")
+    g.add_argument("--subsample", type=int, default=1, metavar="N",
+                   help="VMAF on every N-th frame only (default 1: all)")
+    g = ap.add_argument_group("files and tools")
+    g.add_argument("--fresh", action="store_true", help="ignore cached results from an earlier run")
+    g.add_argument("--keep", action="store_true", help="keep the temporary segment files")
+    g.add_argument("--tmpdir", metavar="DIR",
+                   help="directory for the segments (default: hidden directory next to the input)")
+    g.add_argument("--ffmpeg-dir", metavar="DIR",
+                   help="ffmpeg/ffprobe from here (default /usr/local/ffmpeg/bin, then PATH)")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    a = ap.parse_args()
+
+    a.presets = [p.strip() for p in a.presets.split(",") if p.strip()]
+    bad = [p for p in a.presets if p not in ALL_PRESETS]
+    if bad:
+        ap.error(f"unknown preset(s): {', '.join(bad)}")
+    if a.crf_min > a.crf_max:
+        ap.error("--crf-min is larger than --crf-max")
+    if not os.path.isfile(a.input):
+        sys.exit(f"error: {a.input}: no such file")
+    find_tools(a.ffmpeg_dir)
+
+    j = probe(a.input)
+    vs = [s for s in j["streams"] if s["codec_type"] == "video"
+          and not s.get("disposition", {}).get("attached_pic")]
+    if not vs:
+        sys.exit(f"error: {a.input} has no video track")
+    v = vs[0]
+    dur = float(j["format"].get("duration") or 0)
+    if dur < 60:
+        sys.exit("error: input shorter than a minute")
+    base = os.path.splitext(a.input)[0]
+    a.cache = base + ".x265opt.json"
+    LOG = open(base + ".x265opt.log", "a")
+    LOG.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} x265opt.py version {VERSION}: "
+              f"{' '.join(sys.argv[1:])}\n")
+
+    job = Job(a, a.input, v, dur)
+    log(f"{os.path.basename(a.input)}: {v.get('codec_name')} {v.get('width')}x{v.get('height')} "
+        f"{v.get('pix_fmt')} {job.fps:.3f} fps, {dur / 60:.1f} min")
+    log(f"re-encode: x265 at {job.out_fps:g} fps" + (" (50 fps -> framestep=2)" if job.is50 else "") +
+        f", {'10' if job.ten else '8'} bit; VMAF model {job.model}; target mean >= {a.mean:g}, "
+        f"1% low > {a.low:g}")
+
+    def cleanup(*_):
+        if not a.keep and not a.tmpdir:
+            shutil.rmtree(job.tdir, ignore_errors=True)
+    signal.signal(signal.SIGTERM, lambda *x: (cleanup(), sys.exit(1)))
+    t0 = time.time()
+    try:
+        job.extract()
+        cache = load_cache(a.cache, job.key(), a.fresh)
+        if cache["trials"]:
+            log(f"continuing with {len(cache['trials'])} cached trials from {a.cache}")
+        res = search(job, cache, a)
+    except KeyboardInterrupt:
+        cleanup()
+        sys.exit("\ninterrupted (finished trials are cached, run again to continue)")
+    finally:
+        if a.keep:
+            log(f"segments kept in {job.tdir}")
+    cleanup()
+
+    log(f"\nRESULT for {os.path.basename(a.input)} (target: VMAF mean >= {a.mean:g}, "
+        f"1% low > {a.low:g}; {job.content:.0f} s of content; {hms(time.time() - t0)} total)")
+    log(f"{'preset':9s} {'CRF':>4s} {'VMAF':>6s} {'1%low':>6s} {'size':>6s} {'saved':>6s} "
+        f"{'speed':>6s}  est. full size")
+    for p in a.presets:
+        crf, r = res[p]
+        if r is None:
+            log(f"{p:9s}  (no result)")
+            continue
+        full = os.path.getsize(a.input) * r["bytes"] / job.orig_bytes
+        fs = f"{full / 1e9:.2f} GB" if full >= 1e9 else f"{full / 1e6:.0f} MB"
+        log(f"{p:9s} {('<' + str(a.crf_min)) if crf is None else crf:>4} {r['mean']:6.2f} "
+            f"{r['low1']:6.2f} {100 * r['bytes'] / job.orig_bytes:5.1f}% "
+            f"{100 - 100 * r['bytes'] / job.orig_bytes:5.1f}% {job.content / r['enc']:5.2f}x  {fs}" +
+            ("  (target not reached)" if crf is None else ""))
+    log("size/saved: video bytes vs. the original's same segments (whole file incl. audio: "
+        "est. full size scales the input file); speed: content time / encode time")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+# ============================================================================
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 1)
+# ----------------------------------------------------------------------------
+# MAINTENANCE RULE: whenever a new version of this script is generated,
+#   1. increase VERSION and add an entry to the CHANGELOG at the top,
+#   2. update this prompt list so that it, given alone to an assistant,
+#      reproduces the new version (merge new requirements into the prompts,
+#      do not just append a history of fixes).
+#
+# Prompt 1:
+#   Write a small Python 3 script "x265opt.py" (standard library only,
+#   external tools ffmpeg/ffprobe with libx265 and libvmaf, looked for in
+#   /usr/local/ffmpeg/bin, then PATH; --ffmpeg-dir) to find the best x265
+#   parameters for re-encoding a video file (mkv with a video track).
+#   - Copy (no re-encode) 4 segments of 1 minute at 20/40/60/80% of the
+#     runtime (--segments, --seglen) into a hidden temp dir next to the
+#     input; they are encode source and VMAF reference. Original size =
+#     bytes of these copied segments.
+#   - Input of ~50 fps: re-encode at 25 fps with -vf framestep=2 and
+#     compare against framestep=2 of the reference; other rates are kept.
+#     x265 with log-level=error, keyint 4 s, min-keyint 1 s, open-gop=0,
+#     10-bit output for 10/12-bit sources, colour signalling and HDR10
+#     metadata (master-display, max-cll) taken over from the source;
+#     --x265-params adds more.
+#   - VMAF: libvmaf vmaf_v0.6.1 (vmaf_4k_v0.6.1 from 2560 px wide), all
+#     frames (--subsample), frames paired by settb/setpts=N, json log in
+#     the temp dir. Pool the frames of all segments: mean and 1% low (mean
+#     of the worst 1%). Target: mean >= 95 (--mean) and 1% low > 90 (--low).
+#   - For each preset veryfast, faster, fast, medium, slow (--presets) find
+#     the highest integer CRF in 16..34 (--crf-min/--crf-max) that reaches
+#     the target: binary search for the first preset, then step up/down
+#     from the previous preset's result. Print every trial (CRF, VMAF mean,
+#     1% low, size % of original, saved %, speed).
+#   - Speed = content seconds / encode wall seconds (1 min encoded in
+#     1 min = 1.0); VMAF time not counted.
+#   - Final list, one line per preset: CRF, VMAF mean, 1% low, size % and
+#     saved % vs. the original segments, speed, estimated full file size;
+#     mark presets that miss the target even at the lowest CRF and results
+#     at the upper CRF limit.
+#   - Cache every trial in <input>.x265opt.json (keyed by input name/size,
+#     segment positions, extra params, subsample) so an interrupted run
+#     continues; --fresh ignores it. Append all output to <input>.x265opt.log.
+#     Remove temp files (also on Ctrl-C) unless --keep.
+#   - Help with grouped options and examples; --version.
+#   Add a changelog comment at the top (numeric versions, VERSION constant)
+#   and this prompt list at the end, and keep both updated with every new
+#   version. Command "selfupdate [--yes]" (first parameter): fetch
+#   https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/
+#   x265opt.py (plain raw URL, no GitHub API), compare VERSION, show the
+#   changelog entries of newer versions, check that the file compiles, ask
+#   (or --yes; no terminal -> refuse), keep the old file as <name>.v<N> and
+#   replace atomically.
+# ============================================================================
