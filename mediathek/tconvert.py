@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # ============================================================================
-# tconvert -- CHANGELOG
+# tconvert.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 3
+#   - Renamed from tconvert to tconvert.py like the other scripts.
+#
 # Version 2
 #   - Command selfupdate. Version numbers are now integers.
 #
@@ -12,9 +15,9 @@
 #
 # Run it inside the directory of a series, e.g. Tatort or Tatort.1970:
 #
-#   tconvert dry     show what would be done, change nothing
-#   tconvert doit    create the hard links in ./.out
-#   tconvert selfupdate [--yes]   update this script from GitHub
+#   tconvert.py dry     show what would be done, change nothing
+#   tconvert.py doit    create the hard links in ./.out
+#   tconvert.py selfupdate [--yes]   update this script from GitHub
 #
 # "Koeln/Verdammt S2008E02-thumb.jpg"  ->  ".out/F0687.Verdammt-thumb.jpg"
 #
@@ -45,17 +48,17 @@ import sys
 import unicodedata
 import xml.etree.ElementTree as ET
 
-VERSION = 2
-UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/tconvert"
+VERSION = 3
+UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/tconvert.py"
 EPDATA = "/usr/local/media/etc/epdata.xml"
 OUT = b".out"
 MEDIA = ".mp4"
 
-USAGE = """tconvert version %s - hard link TV recordings to episode names in .out
+USAGE = """tconvert.py version %s - hard link TV recordings to episode names in .out
 
-usage: tconvert dry  [--epdata FILE]   only check and report
-       tconvert doit [--epdata FILE]   create hard links in ./.out
-       tconvert selfupdate [--yes]     update this script from GitHub
+usage: tconvert.py dry  [--epdata FILE]   only check and report
+       tconvert.py doit [--epdata FILE]   create hard links in ./.out
+       tconvert.py selfupdate [--yes]     update this script from GitHub
 
 Run inside the series directory, e.g. Tatort or Tatort.1970.
 Default episode data: %s""" % (VERSION, EPDATA)
@@ -65,7 +68,7 @@ MONTHS = {"jan": 1, "feb": 2, "mär": 3, "mar": 3, "apr": 4, "mai": 5, "jun": 6,
 
 
 def die(msg):
-    sys.exit("tconvert: " + msg)
+    sys.exit("tconvert.py: " + msg)
 
 
 def decode(b):
@@ -358,7 +361,7 @@ def main():
     if args in (["selfupdate"], ["selfupdate", "--yes"]):
         return selfupdate("--yes" in args)
     if args == ["--version"]:
-        print("tconvert version %d" % VERSION)
+        print("tconvert.py version %d" % VERSION)
         return 0
     if "--epdata" in args:
         i = args.index("--epdata")
@@ -480,7 +483,7 @@ if __name__ == "__main__":
 #
 # Prompts to reproduce this script
 #
-#  1. Write a Python script "tconvert" (standard library only). It works in a
+#  1. Write a Python script "tconvert.py" (standard library only). It works in a
 #     directory of TV recordings named "<subdir>/<title> SyyyyEnn.mp4" with
 #     metadata files starting with the same name (.nfo, -thumb.jpg,
 #     -mediainfo.xml, .mp4-DELETE). yyyy is the year, nn the n-th episode first
@@ -503,7 +506,7 @@ if __name__ == "__main__":
 #     and this prompt list at the end, and keep both updated with every new
 #     version. Command "selfupdate [--yes]" as in the other scripts in
 #     mediathek/: fetch https://raw.githubusercontent.com/te36de/vibecoding/
-#     main/mediathek/tconvert (plain raw URL, no GitHub API), compare VERSION,
+#     main/mediathek/tconvert.py (plain raw URL, no GitHub API), compare VERSION,
 #     show the changelog entries of newer versions, check that the file
 #     compiles, ask (or --yes; no terminal -> refuse), keep the old file as
-#     tconvert.v<N> and replace atomically.
+#     tconvert.py.v<N> and replace atomically.
