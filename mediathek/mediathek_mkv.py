@@ -2,6 +2,12 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 29
+#   - ARD "klare Sprache" (also leichte/einfache Sprache) versions are
+#     skipped like audio description (--variants) in any spelling: any
+#     spacing/case in titles, and anywhere in the URL slug (not only at its
+#     end, e.g. ...-klare-sprache-s01-e05) for the page-links fallback.
+#
 # Version 28
 #   - ARD original versions ("Staffel N Originalversion", "... -
 #     (Originalversion)", e.g. Sherlock): download adds the original audio
@@ -298,7 +304,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 28
+VERSION = 29
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -998,8 +1004,9 @@ ARD = "https://www.ardmediathek.de"
 ARD_SEASON_RE = re.compile(r'/serie/([a-z0-9-]+)/staffel-(\d+)/([A-Za-z0-9_=-]+)/(\d+)')
 ARD_VIDEO_RE = re.compile(r'/video/([a-z0-9-]+)/([a-z0-9-]+)/([a-z0-9-]+)/([A-Za-z0-9_=-]+)(?![A-Za-z0-9_=/-])')
 ARD_EP_RE = re.compile(r'-s(\d+)-e(\d+)(?:-([a-z-]+))?$')
-ARD_VARIANT_RE = re.compile(r'-(audiodeskription|mit-gebaerdensprache|gebaerdensprache|'
-                            r'originalversion|omu|klare-sprache|hoerfassung)$')
+ARD_VARIANT_RE = re.compile(r'(?:^|-)(audiodeskription|mit-gebaerdensprache|gebaerdensprache|'
+                            r'originalversion|omu|klare-sprache|leichte-sprache|einfache-sprache|'
+                            r'hoerfassung)(?:-|$)')
 
 
 def video_key(url):
@@ -1036,7 +1043,7 @@ ARD_API = "https://api.ardmediathek.de/page-gateway"
 ARD_GROUPING_RE = re.compile(r'/(?:serie|sendung)/([a-z0-9-]+)/(?:staffel-\d+/)?(Y3Jp[A-Za-z0-9_=-]+)')
 ARD_SXEY_RE = re.compile(r'\(S(\d+)/E(\d+)\)')
 ARD_VARIANT_TITLE_RE = re.compile(r'Audiodeskription|Gebärdensprache|Originalversion|\bOmU\b|'
-                                  r'Hörfassung|Klare Sprache', re.I)
+                                  r'Hörfassung|\b(?:klare|leichte|einfache)[\s_-]+Sprache\b', re.I)
 
 
 def ard_slug(s):
@@ -2890,7 +2897,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 28)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 29)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3067,7 +3074,8 @@ if __name__ == "__main__":
 #   remaining pages via the widget's links.self.href with pageNumber and
 #   pageSize=200. Build /video/<show>/<slug of longTitle>/<partner>/<id>,
 #   numbers from "(Sxx/Eyy)"; EXTRA_TRAILER only with --trailers, other
-#   EXTRA_* only with --extras, AD/DGS/OmU titles or AD season widgets only
+#   EXTRA_* only with --extras, AD/DGS/OmU/"klare|leichte|einfache Sprache"
+#   titles (any spacing/case; slugs: anywhere) or AD season widgets only
 #   with --variants; list an episode with identical (Sxx/Eyy) and title only
 #   once. Original versions (widget "Staffel N Originalversion" or title
 #   "... - (Originalversion)", coreAssetType EXTRA_BONUS_CONTENT) are not
