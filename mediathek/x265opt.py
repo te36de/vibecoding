@@ -2,6 +2,18 @@
 # ============================================================================
 # x265opt.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 3
+#   - Command "compare ORIGINAL CONVERTED": VMAF evaluation of a conversion
+#     made elsewhere, no encoding. Same segments (positions from the
+#     original's runtime), VMAF model and pooled statistics (mean, 1% low,
+#     min) and the same pass/fail target. The converted file is scaled to
+#     the original's size (bicubic) if it differs; a lower frame rate is
+#     matched on the reference (framestep=2 for exactly half, else fps=).
+#     Accurate seeking in both files, --offset for a converted file that
+#     starts earlier/later. Size: whole files and video bit rates; a
+#     warning if the runtimes differ (cut or speed change) or the score
+#     is so low that the files are probably not aligned.
+#
 # Version 2
 #   - --codec x265|x264|x264,x265: run the same CRF search with x264
 #     (libx264) instead of, or in addition to, x265. Same presets, keyint,
@@ -43,6 +55,9 @@ mean >= 95 and 1% low (average of the worst 1% of frames) > 90.
 
 Commands:
   x265opt.py input.mkv [options]
+  x265opt.py compare ORIGINAL CONVERTED [options]
+                      only evaluate an existing conversion (no encoding):
+                      same segments, VMAF mean / 1% low and target check
   x265opt.py selfupdate [--yes]
 
 Interrupted runs continue from the cache <input>.x265opt.json (x264:
@@ -63,7 +78,7 @@ import sys
 import tempfile
 import time
 
-VERSION = 2
+VERSION = 3
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/x265opt.py"
 CODECS = {"x265": "libx265", "x264": "libx264"}
 PRESETS = ["veryfast", "faster", "fast", "medium", "slow"]
@@ -386,6 +401,173 @@ def save_cache(path, cache):
     os.replace(tmp, path)
 
 
+# ---------------------------------------------------------------- compare
+
+def vbitrate(j, v):
+    """video bit rate in bit/s from stream, mkvmerge BPS tag, or None"""
+    for x in (v.get("bit_rate"), (v.get("tags") or {}).get("BPS"),
+              (v.get("tags") or {}).get("BPS-eng")):
+        try:
+            if x and int(x) > 0:
+                return int(x)
+        except ValueError:
+            pass
+    return None
+
+
+def first_video(path):
+    j = probe(path)
+    vs = [s for s in j["streams"] if s["codec_type"] == "video"
+          and not s.get("disposition", {}).get("attached_pic")]
+    if not vs:
+        sys.exit(f"error: {path} has no video track")
+    return j, vs[0]
+
+
+def compare(argv):
+    global LOG
+    me = os.path.basename(sys.argv[0])
+    ap = argparse.ArgumentParser(
+        prog=f"{me} compare", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="VMAF evaluation of an existing conversion (made by any tool) against "
+                    "its original,\nwith the same segments, statistics and target as the "
+                    "CRF search.",
+        epilog=f"""examples:
+  {me} compare orig.mkv conv.mkv
+  {me} compare orig.mkv conv.mkv --offset 0.48   converted starts 0.48 s later
+  {me} compare orig.mkv conv.mkv --segments 8    more coverage
+
+version {VERSION}""")
+    ap.add_argument("original", help="the source the conversion was made from (VMAF reference)")
+    ap.add_argument("converted", help="the conversion to evaluate")
+    g = ap.add_argument_group("target quality")
+    g.add_argument("--mean", type=float, default=95.0, metavar="V",
+                   help="minimum VMAF mean (default 95)")
+    g.add_argument("--low", type=float, default=90.0, metavar="V",
+                   help="the 1%% low must be above this (default 90)")
+    g = ap.add_argument_group("segments and VMAF")
+    g.add_argument("--segments", type=int, default=4, help="number of segments (default 4)")
+    g.add_argument("--seglen", type=float, default=60, metavar="S",
+                   help="length of each segment in seconds (default 60)")
+    g.add_argument("--subsample", type=int, default=1, metavar="N",
+                   help="VMAF on every N-th frame only (default 1: all)")
+    g.add_argument("--offset", type=float, default=0.0, metavar="S",
+                   help="the converted file's timestamps are S seconds later than the "
+                        "original's (negative: earlier); default 0")
+    ap.add_argument("--ffmpeg-dir", metavar="DIR",
+                    help="ffmpeg/ffprobe from here (default /usr/local/ffmpeg/bin, then PATH)")
+    a = ap.parse_args(argv)
+    for f in (a.original, a.converted):
+        if not os.path.isfile(f):
+            sys.exit(f"error: {f}: no such file")
+    find_tools(a.ffmpeg_dir, [])
+
+    jo, vo = first_video(a.original)
+    jc, vc = first_video(a.converted)
+    do = float(jo["format"].get("duration") or 0)
+    dc = float(jc["format"].get("duration") or 0)
+    if do < 60:
+        sys.exit("error: original shorter than a minute")
+    fo = rate(vo.get("avg_frame_rate") or "0") or rate(vo.get("r_frame_rate") or "0")
+    fc = rate(vc.get("avg_frame_rate") or "0") or rate(vc.get("r_frame_rate") or "0")
+    wo, ho = int(vo.get("width") or 0), int(vo.get("height") or 0)
+    wc, hc = int(vc.get("width") or 0), int(vc.get("height") or 0)
+
+    LOG = open(os.path.splitext(a.converted)[0] + ".x265opt.log", "a")
+    LOG.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} x265opt.py version {VERSION}: "
+              f"compare {' '.join(sys.argv[2:])}\n")
+
+    def desc(path, v, fps, dur):
+        return (f"{os.path.basename(path)}: {v.get('codec_name')} {v.get('width')}x"
+                f"{v.get('height')} {v.get('pix_fmt')} {fps:.3f} fps, {dur / 60:.1f} min")
+    log("original:  " + desc(a.original, vo, fo, do))
+    log("converted: " + desc(a.converted, vc, fc, dc))
+    if abs(dc - do) > max(2.0, 0.01 * do):
+        log(f"WARNING: runtimes differ by {dc - do:+.1f} s - cut differently or speed changed "
+            "(e.g. 25 -> 24 fps); segments may not line up")
+
+    # frame rate matching: pair frame by frame at the lower rate
+    dfil, rfil = [], []
+    if fc and fo and abs(fc - fo) > 0.01:
+        if abs(fo - 2 * fc) < 0.05:
+            rfil.append("framestep=2")
+        elif fc < fo:
+            rfil.append(f"fps={vc.get('avg_frame_rate') or fc}")
+        else:
+            dfil.append(f"fps={vo.get('avg_frame_rate') or fo}")
+    pair = min(fc or fo, fo or fc)
+    if (wc, hc) != (wo, ho):
+        dfil.append(f"scale={wo}:{ho}:flags=bicubic")
+    ten = any(x in (v.get("pix_fmt") or "") for v in (vo, vc) for x in ("10", "12"))
+    fmt = "format=" + ("yuv420p10le" if ten else "yuv420p")
+    tb = f"settb=1/{round(pair * 1000)},setpts=N*1000"
+    model = "vmaf_4k_v0.6.1" if wo >= 2560 else "vmaf_v0.6.1"
+    log("matching: " + (", ".join(
+        (["converted: " + ",".join(dfil)] if dfil else []) +
+        (["original: " + ",".join(rfil)] if rfil else [])) or "none needed") +
+        f"; pairs at {pair:g} fps; VMAF model {model}" +
+        (f"; offset {a.offset:+g} s" if a.offset else ""))
+
+    n = a.segments
+    seglen = min(a.seglen, do / (n + 1))
+    starts = [do * (i + 1) / (n + 1) - seglen / 2 for i in range(n)]
+    log(f"segments: {n} x {seglen:.0f} s at " + ", ".join(hms(x) for x in starts))
+
+    tdir = tempfile.mkdtemp(prefix=".x265opt.", dir=os.path.dirname(os.path.abspath(a.converted)))
+    scores, segres = [], []
+    t0 = time.time()
+    try:
+        for i, st in enumerate(starts):
+            log(f"\r  segment {i + 1}/{n} VMAF ...", end="")
+            sc = max(0.0, st + a.offset)
+            lavfi = (f"[0:v:0]{','.join(dfil + [fmt, tb])}[d];"
+                     f"[1:v:0]{','.join(rfil + [fmt, tb])}[r];"
+                     f"[d][r]libvmaf=model=version={model}:n_threads={os.cpu_count() or 4}"
+                     f":n_subsample={a.subsample}:shortest=1:log_fmt=json:log_path=vmaf.json")
+            cmd = [FF, "-hide_banner", "-v", "error", "-nostdin",
+                   "-ss", f"{sc:.3f}", "-t", f"{seglen:.3f}", "-i", os.path.abspath(a.converted),
+                   "-ss", f"{st:.3f}", "-t", f"{seglen:.3f}", "-i", os.path.abspath(a.original),
+                   "-lavfi", lavfi, "-f", "null", "-"]
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", cwd=tdir)
+            jf = os.path.join(tdir, "vmaf.json")
+            if r.returncode or not os.path.exists(jf):
+                sys.exit(f"\nerror: VMAF failed: {r.stderr.strip()[-500:]}\n  {' '.join(cmd)}")
+            with open(jf) as f:
+                fr = [x["metrics"]["vmaf"] for x in json.load(f)["frames"]]
+            os.remove(jf)
+            if not fr:
+                sys.exit(f"\nerror: no frames compared in segment {i + 1}")
+            scores += fr
+            segres.append((st, sum(fr) / len(fr), min(fr), len(fr)))
+    except KeyboardInterrupt:
+        sys.exit("\ninterrupted")
+    finally:
+        shutil.rmtree(tdir, ignore_errors=True)
+    print("\r" + " " * 40 + "\r", end="")
+    for st, m, mn, nf in segres:
+        log(f"  segment at {hms(st):>7s}: VMAF {m:6.2f}  min {mn:6.2f}  ({nf} frames)")
+
+    srt = sorted(scores)
+    k = max(1, len(srt) // 100)
+    mean, low1 = sum(srt) / len(srt), sum(srt[:k]) / k
+    ok = mean >= a.mean and low1 > a.low
+    so, sc_ = os.path.getsize(a.original), os.path.getsize(a.converted)
+    bo, bc = vbitrate(jo, vo), vbitrate(jc, vc)
+    log(f"\nRESULT {os.path.basename(a.converted)} vs. {os.path.basename(a.original)} "
+        f"(target: VMAF mean >= {a.mean:g}, 1% low > {a.low:g}; {len(srt)} frames; "
+        f"{hms(time.time() - t0)} total)")
+    log(f"VMAF {mean:6.2f}  1%low {low1:6.2f}  min {srt[0]:6.2f}  -> "
+        f"{'ok (indistinguishable by this target)' if ok else 'FAIL'}")
+    log(f"file size {sc_ / 1e6:.0f} MB vs. {so / 1e6:.0f} MB = {100 * sc_ / so:.1f}% "
+        f"(saved {100 - 100 * sc_ / so:.1f}%)" +
+        (f"; video {bc / 1e6:.2f} vs. {bo / 1e6:.2f} Mbit/s = {100 * bc / bo:.1f}%"
+         if bo and bc else ""))
+    if mean < 60:
+        log("WARNING: very low score - the files are probably not aligned in time; "
+            "check --offset (or a different cut/speed)")
+    return 0 if ok else 2
+
+
 # ---------------------------------------------------------------- selfupdate
 
 def selfupdate(assume_yes=False):
@@ -454,6 +636,8 @@ def main():
                                      description="update this script from GitHub")
         sp.add_argument("--yes", "-y", action="store_true", help="replace without asking")
         return selfupdate(sp.parse_args(sys.argv[2:]).yes)
+    if len(sys.argv) > 1 and sys.argv[1] == "compare" and not os.path.exists("compare"):
+        return compare(sys.argv[2:])
 
     RF = argparse.RawDescriptionHelpFormatter
     ap = argparse.ArgumentParser(
@@ -463,6 +647,7 @@ def main():
   {me} film.mkv                        all five presets, default target
   {me} film.mkv --presets medium,slow  only these
   {me} film.mkv --codec x264,x265      compare x264 with x265
+  {me} compare film.mkv conv.mkv       only evaluate a conversion made elsewhere
   {me} film.mkv --mean 93 --low 88     "good enough" instead of indistinguishable
   {me} selfupdate                      update from GitHub
 
@@ -583,7 +768,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 2)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 3)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -634,6 +819,20 @@ if __name__ == "__main__":
 #     its own cache (x265: <input>.x265opt.json with the same key as
 #     before, so old caches stay valid; x264: <input>.x265opt.x264.json).
 #     The final table has a codec column, codecs in the given order.
+#   - Command "compare ORIGINAL CONVERTED" (first parameter): no encoding,
+#     only VMAF of a conversion made by any tool against its original,
+#     same segment positions (from the original's runtime; --segments,
+#     --seglen), model, pooled mean / 1% low / min, target (--mean, --low)
+#     and --subsample. Decode both with accurate input seeking (-ss/-t
+#     before each -i; --offset S shifts the converted file). Scale the
+#     converted to the original's size with bicubic if different; match
+#     frame rates on the higher-rate side (framestep=2 for exactly half,
+#     else fps=); both to yuv420p or yuv420p10le if either is >8 bit; pair
+#     with settb/setpts=N. Print per-segment mean/min, the result with
+#     ok/FAIL (exit code 0/2), file size and video bit rate ratios (stream
+#     bit_rate or mkvmerge BPS tag); warn if runtimes differ (> 2 s and
+#     1%) or the mean is < 60 (probably misaligned). Log to
+#     <converted>.x265opt.log.
 #   - Help with grouped options and examples; --version.
 #   Add a changelog comment at the top (numeric versions, VERSION constant)
 #   and this prompt list at the end, and keep both updated with every new
