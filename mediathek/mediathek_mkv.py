@@ -2,6 +2,10 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 38
+#   - list-title --url: print each file name with its video URL (tab
+#     separated), e.g. to find the Mediathek page of a downloaded file.
+#
 # Version 37
 #   - epdata-rename updated only one entry of .mediathek_mkv.json when ARD
 #     has the same film under two URLs (both pointing to one file); the other
@@ -344,8 +348,10 @@ Usage:
                                                   linked from a ZDF collection/series page,
                                                   an ARD series page or an ARTE collection
                                                   (RC-...) (all seasons, sorted SxxEyy)
-  mediathek_mkv.py list-title INDEX_URL [...]     print the file names list-download
-                                                  would create (no download)
+  mediathek_mkv.py list-title INDEX_URL [--url] [...]
+                                                  print the file names list-download
+                                                  would create (no download); --url: with
+                                                  the video URL after a tab
   mediathek_mkv.py list-download INDEX_URL [opts] download all of them
   mediathek_mkv.py list-validate [--print-current]
                                                   run "list" on the built-in test pages
@@ -376,7 +382,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 37
+VERSION = 38
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1909,7 +1915,7 @@ def list_titles(urls, a=None):
                 failed += 1
                 print(f"FAILED: {note}", file=sys.stderr)
                 continue
-            print(name, flush=True)
+            print(f"{name}\t{url}" if getattr(a, "url", False) else name, flush=True)
             if note:
                 print(f"   ({note})", file=sys.stderr)
     return 1 if failed else 0
@@ -3300,6 +3306,7 @@ def main():
     p = sub.add_parser("list-title", help="print the file names list-download would create")
     list_opts(p)
     dl_opts(p)
+    p.add_argument("--url", action="store_true", help="also print each video's URL (after a tab)")
     p = sub.add_parser("list-validate", help="check 'list' against stored expected results")
     p.add_argument("--print-current", action="store_true",
                    help="also print current results in VALIDATE format")
@@ -3420,7 +3427,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 37)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 38)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3434,7 +3441,8 @@ if __name__ == "__main__":
 #   First CLI argument is a command; no argument prints the usage:
 #     list INDEX_URL            print play URLs found on a ZDF index page
 #     list-title INDEX_URL      print the file names list-download would
-#                               create, using only yt-dlp metadata
+#                               create (--url: name TAB video URL),
+#                               using only yt-dlp metadata
 #                               (--print with title/series/season/episode,
 #                               4 in parallel); note on stderr if a file
 #                               exists or would be renamed
