@@ -2,6 +2,12 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 42
+#   - --quiet-skip (list-download, list-download-metadata, list-download-all,
+#     download, download-all, download-metadata): videos that are skipped
+#     because their file/.nfo exists print nothing, not even their
+#     "=== [n] URL" line; the final line counts them.
+#
 # Version 41
 #   - ARD listing summary starts with the number of videos listed, then the
 #     numbered ones ("ard: Tatort: 294 videos listed; numbered: 0 seasons,
@@ -378,7 +384,7 @@ Usage:
   mediathek_mkv.py list-validate [--print-current]
                                                   run "list" on the built-in test pages
                                                   and compare with stored results
-  mediathek_mkv.py list-download-metadata INDEX_URL [--force] [--dry-run]
+  mediathek_mkv.py list-download-metadata INDEX_URL [--force] [--dry-run] [--quiet-skip]
   mediathek_mkv.py list-download-all INDEX_URL [opts]
                                                   list-download, then metadata for the
                                                   episodes it downloaded
@@ -398,7 +404,7 @@ Usage:
   mediathek_mkv.py download-all [URL] [opts]      download, then write the Kodi .nfo +
                                                   images for each URL (if missing)
   opts: [-o OUT.mkv] [--info-json INFO.json] [--prefer-codec hevc] [--max-height N]
-        [--keep] [--dry-run] [--epdata FILE] [--no-epdata]
+        [--keep] [--dry-run] [--quiet-skip] [--epdata FILE] [--no-epdata]
   (-o and --info-json only for a single download)
 
 Existing results are skipped. Work happens in ./.tmp/, the finished MKV is
@@ -406,7 +412,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 41
+VERSION = 42
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2514,8 +2520,9 @@ def metadata_many(urls, a, series_url=None):
     series_done = False
     st = getattr(a, "state", None)
     shared = shared_files(st) if st else set()
+    quiet_skip_start(a)
     for n, url in enumerate(urls, 1):
-        print(f"=== [{n}] {url}", file=sys.stderr)
+        header(a, f"=== [{n}] {url}")
         e = st.ep(url) if st and not getattr(a, "refresh", False) and not a.force else None
         if e and e.get("file") in shared:
             e = None
@@ -2553,8 +2560,12 @@ def metadata_many(urls, a, series_url=None):
         finally:
             if st and not a.dry_run:
                 st.save()
+    if isinstance(sys.stderr, QuietSkip):
+        sys.stderr.end()
+    quiet = quiet_skip_end()
     if len(urls) > 1:
-        print(f"=== {len(urls) - len(failed)} ok, {len(failed)} failed", file=sys.stderr)
+        print(f"=== {len(urls) - len(failed)} ok, {len(failed)} failed"
+              + (f" ({quiet} skipped quietly)" if quiet else ""), file=sys.stderr)
     return 1 if failed else 0
 
 
@@ -3368,13 +3379,91 @@ def selfupdate(assume_yes=False):
 
 
 # ---------------------------------------------------------------- main
+class QuietSkip:
+    """stderr for --quiet-skip: drops "skip: ..." lines and prints a video's
+    "=== [n] URL" header only when anything else is written for it"""
+
+    def __init__(self, real):
+        self.real, self.header, self.swallow, self.skipped = real, None, False, 0
+
+    def start(self, header):
+        self.header, self.swallow = header, False
+
+    def write(self, s):
+        if self.swallow and s == "\n":
+            self.swallow = False
+            return len(s)
+        self.swallow = False
+        if s.startswith("skip:") and self.header is not None:
+            self.swallow = True
+            self.skipped += 1
+            return len(s)
+        if self.header is not None and s:
+            h, self.header = self.header, None
+            self.real.write(h)
+        return self.real.write(s)
+
+    def end(self):
+        self.header = None
+
+    def release(self):
+        """something else is printed for this video: show its header first"""
+        if self.header is not None:
+            h, self.header = self.header, None
+            self.real.write(h)
+            self.real.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+class QuietSkipOut:
+    """stdout for --quiet-skip: releases the held-back header first"""
+
+    def __init__(self, real, err):
+        self.real, self.err = real, err
+
+    def write(self, s):
+        if s:
+            self.err.release()
+        return self.real.write(s)
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def header(a, text):
+    """print the "=== [n] URL" line, or hold it back with --quiet-skip"""
+    if isinstance(sys.stderr, QuietSkip):
+        sys.stderr.start(text + "\n")
+    else:
+        print(text, file=sys.stderr)
+
+
+def quiet_skip_start(a):
+    if getattr(a, "quiet_skip", False) and not isinstance(sys.stderr, QuietSkip):
+        sys.stderr = QuietSkip(sys.stderr)
+        sys.stdout = QuietSkipOut(sys.stdout, sys.stderr)
+
+
+def quiet_skip_end():
+    if isinstance(sys.stderr, QuietSkip):
+        q = sys.stderr
+        sys.stderr = q.real
+        if isinstance(sys.stdout, QuietSkipOut):
+            sys.stdout = sys.stdout.real
+        return q.skipped
+    return 0
+
+
 def download_many(urls, a):
     ok = 0
     failed = []
     st = getattr(a, "state", None)
     shared = shared_files(st) if st else set()
+    quiet_skip_start(a)
     for n, url in enumerate(urls, 1):
-        print(f"=== [{n}] {url}", file=sys.stderr)
+        header(a, f"=== [{n}] {url}")
         e = st.ep(url) if st and not getattr(a, "refresh", False) and not a.output else None
         if e and e.get("file") in shared:       # several videos on one file: sort out
             e = None
@@ -3401,7 +3490,11 @@ def download_many(urls, a):
         finally:
             if st and not a.dry_run:
                 st.save()
-    print(f"=== {ok} ok, {len(failed)} failed", file=sys.stderr)
+    if isinstance(sys.stderr, QuietSkip):
+        sys.stderr.end()
+    quiet = quiet_skip_end()
+    print(f"=== {ok} ok, {len(failed)} failed" + (f" ({quiet} skipped quietly)" if quiet else ""),
+          file=sys.stderr)
     for u in failed:
         print(f"failed: {u}", file=sys.stderr)
     return 1 if failed else 0
@@ -3430,6 +3523,8 @@ def main():
         p.add_argument("--refresh", action="store_true",
                        help=f"ignore what {STATE_FILE} knows, ask yt-dlp again")
         p.add_argument("--keep", action="store_true", help="keep the temporary work directory")
+        p.add_argument("--quiet-skip", action="store_true",
+                       help="no output for videos that are skipped because they exist")
         epdata_opts(p)
         p.add_argument("--dry-run", action="store_true", help="only print what would be done")
 
@@ -3469,6 +3564,8 @@ def main():
         p.add_argument("--dry-run", action="store_true", help="only print what would be written")
         p.add_argument("--refresh", action="store_true",
                        help=f"ignore what {STATE_FILE} knows, ask yt-dlp again")
+        p.add_argument("--quiet-skip", action="store_true",
+                       help="no output for videos whose .nfo exists")
         epdata_opts(p)
     p = sub.add_parser("list-download-metadata",
                        help="write Kodi .nfo and image files for all videos of an index page")
@@ -3583,7 +3680,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 41)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 42)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3612,6 +3709,11 @@ if __name__ == "__main__":
 #   failed. Must also work on Windows: call yt-dlp with --encoding utf-8 and
 #   read its output as UTF-8, set stdout/stderr errors="backslashreplace".
 #     download-metadata [URL]   (URLs from stdin without URL) and
+#     --quiet-skip              (download and metadata commands): hold
+#                               back each "=== [n] URL" line and print it
+#                               only before the first other output for that
+#                               video; drop "skip: ..." lines; the final
+#                               "=== N ok" line adds "(K skipped quietly)".
 #     download-all [URL]        download (URL or URLs from stdin, same
 #                               options, no -o), then download-metadata for
 #                               all these URLs (existing .nfo are skipped).
