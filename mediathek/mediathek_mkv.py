@@ -2,6 +2,16 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 43
+#   - Same name, several videos: the owner of the plain-named file is also
+#     found when the file was renamed after downloading (epdata-rename); no
+#     plain-named file stays: if the owner's .id<id> name exists already,
+#     the plain one becomes .id<id>.dup (a duplicate to delete), if the
+#     owner is unknown .id-unknown. Videos whose .id file exists while plain
+#     files of their name are around are not skipped, so this is cleaned up.
+#   - Downloads of videos sharing a name also write each one's .nfo and
+#     images under its .id name (to compare them).
+#
 # Version 42
 #   - --quiet-skip (list-download, list-download-metadata, list-download-all,
 #     download, download-all, download-metadata): videos that are skipped
@@ -412,7 +422,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 42
+VERSION = 43
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2524,7 +2534,10 @@ def metadata_many(urls, a, series_url=None):
     for n, url in enumerate(urls, 1):
         header(a, f"=== [{n}] {url}")
         e = st.ep(url) if st and not getattr(a, "refresh", False) and not a.force else None
-        if e and e.get("file") in shared:
+        if e and (e.get("file") in shared or plain_leftover(e) or
+                  (e.get("base") and e.get("file") and Path(e["file"]).exists()
+                   and e.get("nfo") and not Path(e["nfo"]).exists()
+                   and Path(e["file"]).stem != Path(e["nfo"]).stem)):
             e = None
         if e and e.get("nfo"):                  # known from .mediathek_mkv.json: no yt-dlp
             if Path(e["nfo"]).exists() and (not e.get("is_episode") or Path("tvshow.nfo").exists()):
@@ -2624,36 +2637,59 @@ def resolve_stem(st, url, stem, vid, a, dest_dir=Path(".")):
         f = me.get("file") or ""
         return f[:-4] if f.startswith(stem + ".id") and (dest_dir / f).exists() else stem
     group[key] = me
-    # who owns the plain stem.* files: the url logged as downloading them,
-    # else the only entry naming that file
+    if getattr(a, "collided", None) is not None:    # these get their own .nfo/images after
+        a.collided.update(e.get("url") for e in group.values() if e.get("url"))
+        a.collided.add(url)
+    # who owns the plain stem.* files: the url logged as downloading them
+    # (under whatever name, followed through later renames), else the only
+    # entry naming that file
     plain = stem + ".mkv"
-    owner = next((ev.get("url") for ev in st.data["log"]
-                  if ev.get("event") == "downloaded" and ev.get("file") == plain), None)
+    moved = {ev["old"]: ev["file"] for ev in st.data["log"]
+             if ev.get("event") == "renamed" and ev.get("old") and ev.get("file")}
+
+    def final(f):
+        seen = set()
+        while f in moved and f not in seen:
+            seen.add(f)
+            f = moved[f]
+        return f
+
+    owner = next((ev.get("url") for ev in reversed(st.data["log"])
+                  if ev.get("event") == "downloaded" and ev.get("url") and ev.get("file")
+                  and (ev["file"] == plain or final(ev["file"]) == plain)), None)
     owner_key = video_key(owner) if owner else None
     if owner_key not in group:
         claim = [k for k, e in group.items() if e.get("file") == plain]
         owner_key = claim[0] if len(claim) == 1 else None
     files = own_files(stem, dest_dir)
-    if files and owner_key:
-        oe = group[owner_key] if owner_key != key else me
-        try:
-            oid = vid if owner_key == key else (oe.get("id") or ytdlp_id(oe["url"]))
-        except Exception as ex:
-            print(f"warning: {ex}; {plain} keeps its name", file=sys.stderr)
-            oid = None
-        if oid:
-            new = stem + id_suffix(oid)
-            for p in files:
-                t = dest_dir / (new + p.name[len(stem):])
-                print(f"{'would rename' if a.dry_run else 'renamed'}: {p.name} -> {t.name}  "
-                      f"(another video has the same name)", file=sys.stderr)
-                if not a.dry_run and not t.exists():
-                    os.rename(p, t)
+    if files:
+        oe = (group[owner_key] if owner_key != key else me) if owner_key else {}
+        oid = None
+        if owner_key:
+            try:
+                oid = vid if owner_key == key else (oe.get("id") or ytdlp_id(oe["url"]))
+            except Exception as ex:
+                print(f"warning: {ex}", file=sys.stderr)
+        # no plain name may stay: unknown owner -> .id-unknown; the owner's id
+        # name exists already (downloaded again) -> .dup, for you to delete
+        new = stem + (id_suffix(oid) if oid else ".id-unknown")
+        for p in files:
+            t = dest_dir / (new + p.name[len(stem):])
+            if t.exists():
+                t = dest_dir / (new + ".dup" + p.name[len(stem):])
+            n = 1
+            while t.exists():
+                n += 1
+                t = dest_dir / (new + f".dup{n}" + p.name[len(stem):])
+            print(f"{'would rename' if a.dry_run else 'renamed'}: {p.name} -> {t.name}  "
+                  f"(another video has the same name)", file=sys.stderr)
             if not a.dry_run:
-                ou = oe.get("url") or url
-                st.set_ep(ou, id=str(oid), base=stem, file=new + ".mkv",
-                          nfo=(new + ".nfo") if (dest_dir / (new + ".nfo")).exists() else None)
-                st.log("renamed", url=ou, file=new + ".mkv", old=plain, why="same name as another video")
+                os.rename(p, t)
+        if oid and owner_key and not a.dry_run:
+            ou = oe.get("url") or url
+            st.set_ep(ou, id=str(oid), base=stem, file=new + ".mkv",
+                      nfo=(new + ".nfo") if (dest_dir / (new + ".nfo")).exists() else None)
+            st.log("renamed", url=ou, file=new + ".mkv", old=plain, why="same name as another video")
     # other entries that only pointed to the plain file: it was never theirs
     if not a.dry_run:
         for k, e in group.items():
@@ -2666,6 +2702,12 @@ def resolve_stem(st, url, stem, vid, a, dest_dir=Path(".")):
     print(f"note: {plain}: {len(group)} videos get this name, each is named "
           f"{stem}.id<id>.mkv", file=sys.stderr)
     return stem + id_suffix(vid or key)
+
+
+def plain_leftover(e):
+    """an entry named <base>.id<id> while files named plain <base>.* exist"""
+    b, f = e.get("base"), e.get("file") or ""
+    return bool(b and f.startswith(b + ".id") and own_files(b))
 
 
 def shared_files(st):
@@ -3461,11 +3503,13 @@ def download_many(urls, a):
     failed = []
     st = getattr(a, "state", None)
     shared = shared_files(st) if st else set()
+    if not hasattr(a, "collided"):
+        a.collided = set()
     quiet_skip_start(a)
     for n, url in enumerate(urls, 1):
         header(a, f"=== [{n}] {url}")
         e = st.ep(url) if st and not getattr(a, "refresh", False) and not a.output else None
-        if e and e.get("file") in shared:       # several videos on one file: sort out
+        if e and (e.get("file") in shared or plain_leftover(e)):   # same name: sort out
             e = None
         if e and e.get("file"):                 # known from .mediathek_mkv.json: no yt-dlp
             if Path(e["file"]).exists():
@@ -3495,6 +3539,14 @@ def download_many(urls, a):
     quiet = quiet_skip_end()
     print(f"=== {ok} ok, {len(failed)} failed" + (f" ({quiet} skipped quietly)" if quiet else ""),
           file=sys.stderr)
+    same = [u for u in getattr(a, "collided", ()) if u]
+    if same and not a.output:
+        # videos sharing a name: each gets its .nfo/images under its id name,
+        # to compare them
+        print(f"=== metadata for {len(same)} video(s) sharing a name", file=sys.stderr)
+        a.collided = None
+        a.force = getattr(a, "force", False)
+        metadata_many(same, a)
     for u in failed:
         print(f"failed: {u}", file=sys.stderr)
     return 1 if failed else 0
@@ -3680,7 +3732,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 42)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 43)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4067,7 +4119,13 @@ if __name__ == "__main__":
 #   <base>.mkv (else the only entry pointing to it): rename them to that
 #   URL's id (ask yt-dlp --print id if not recorded), log "renamed"; other
 #   entries that only pointed to <base>.mkv lose file/nfo/downloaded so they
-#   get their own download. Entries sharing one file are not skipped as
+#   get their own download. The owner's "downloaded" event may name an older
+#   file name: follow "renamed" events (old -> file). No plain <base>.* may
+#   stay: target exists -> <base>.id<id>.dup<rest> (dup2 ...), owner unknown
+#   -> <base>.id-unknown<rest>. Entries named <base>.id* while plain <base>.*
+#   files exist are not skipped as known. After download_many, run the
+#   metadata for all URLs involved in such a name clash (.nfo/images under
+#   their .id names). Entries sharing one file are not skipped as
 #   known (download and metadata) so this sorts them out. A URL alone again
 #   keeps its .id name. epdata-rename keeps a .id<id> ending. --dry-run only
 #   prints "would rename".
