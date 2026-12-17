@@ -2,6 +2,18 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 51
+#   - New command ignore URL|NAME: the video is never downloaded again and
+#     skipped silently (no "seemingly deleted" warning). NAME is a file name
+#     with or without .mkv. If its files exist, asks whether to delete them
+#     (else they stay, no longer tracked). A URL never downloaded can be
+#     ignored in advance. If it was one of several videos with the same name
+#     and its files are gone, and only one other is left, that one loses its
+#     .id<id> ending (MKV, .nfo, images). Ignored videos do not count as
+#     having the same name.
+#   - list-* commands without URL use the first URL in 00from.txt of the
+#     current directory.
+#
 # Version 50
 #   - Subtitle cues that start after the end of the video (credits the
 #     Mediathek version does not contain) are dropped, not only those more
@@ -461,6 +473,8 @@ Usage:
                                                   subtitles that start hours after the
                                                   video (broadcast time code) moved back;
                                                   prints OK / NEEDFIX / FIXED <file>
+  mediathek_mkv.py ignore URL|NAME                never download this video again, skip it
+                                                  silently; asks whether to delete its files
   mediathek_mkv.py purge NAME [--dry-run] [--yes] delete all files of download NAME (incl.
                                                   .id/.dup variants, .nfo, images), forget
                                                   it in .mediathek_mkv.json (log kept)
@@ -479,7 +493,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 50
+VERSION = 51
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1934,6 +1948,19 @@ def list_validate(print_current=False):
 
 # ---------------------------------------------------------------- local state
 STATE_FILE = ".mediathek_mkv.json"
+FROM_FILE = "00from.txt"            # the series URL of this directory (list-* default)
+
+
+def from_file_url():
+    """first URL in 00from.txt of the current directory"""
+    try:
+        for line in Path(FROM_FILE).read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                return line.split()[0]
+    except OSError:
+        pass
+    sys.exit(f"no URL given and no {FROM_FILE} with one in this directory")
 
 
 def now_iso():
@@ -2671,6 +2698,7 @@ def metadata_many(urls, a, series_url=None):
     failed = []
     series_done = False
     st = getattr(a, "state", None)
+    urls = not_ignored(urls, st)
     shared = shared_files(st) if st else set()
     import collections
     shared_nfos = {f for f, c in collections.Counter(
@@ -2777,8 +2805,9 @@ def resolve_stem(st, url, stem, vid, a, dest_dir=Path(".")):
     if vid and not a.dry_run:
         st.set_ep(url, id=str(vid), base=stem)
     group = {k: e for k, e in st.data["episodes"].items()
-             if k != key and (e.get("base") == stem or e.get("file") == stem + ".mkv"
-                              or (e.get("file") or "").startswith(stem + ".id"))}
+             if k != key and not e.get("ignored")
+             and (e.get("base") == stem or e.get("file") == stem + ".mkv"
+                  or (e.get("file") or "").startswith(stem + ".id"))}
     if not group:
         # alone (again): keep an id name it already has
         f = me.get("file") or ""
@@ -3607,6 +3636,92 @@ def fix_subs(a):
     return rc
 
 
+def not_ignored(urls, st):
+    """urls without those marked by the ignore command (silently)"""
+    if not st:
+        return urls
+    return [u for u in urls if not (st.ep(u) or {}).get("ignored")]
+
+
+def ignore(a):
+    """mark a video (URL, or file name with/without .mkv) as never to be
+    downloaded again: no download, no "seemingly deleted" warning. Its files,
+    if present, are deleted after asking, else left alone untracked. If it
+    was one of several videos with the same name (.id<id> files) and only
+    one other is left, that one loses its .id part."""
+    import shutil
+    st = State()
+    target = a.target
+    if re.match(r"https?://", target):
+        k = video_key(target)
+        e = st.data["episodes"].get(k)
+        if e is None:                       # never downloaded: ignore it in advance
+            e = st.data["episodes"][k] = {"url": target}
+        hits = [(k, e)]
+    else:
+        name = re.sub(r"\.(mkv|nfo)$", "", target)
+        hits = [(k, e) for k, e in st.data["episodes"].items()
+                if e.get("file") == name + ".mkv" or e.get("nfo") == name + ".nfo"]
+        if not hits:
+            hits = [(k, e) for k, e in st.data["episodes"].items() if e.get("base") == name]
+        if not hits:
+            sys.exit(f"{name}: no video of that name in {STATE_FILE}")
+        if len(hits) > 1:
+            names = ", ".join(e.get("file") or e.get("url") for _, e in hits)
+            sys.exit(f"{name} is the name of {len(hits)} videos ({names}): give the .id name or the URL")
+    k, e = hits[0]
+    if e.get("ignored"):
+        print(f"already ignored: {e.get('url')}", file=sys.stderr)
+        return 0
+    stem = (e.get("file") or "")[:-4] or None
+    files = own_files(stem) if stem else []
+    if e.get("nfo") and Path(e["nfo"]).exists() and Path(e["nfo"]) not in files:
+        files.append(Path(e["nfo"]))
+    gone = True
+    if files:
+        for f in sorted(files):
+            print(f"  {f.name}")
+        try:
+            ans = input(f"delete these {len(files)} file(s)? [y/N] ")
+        except EOFError:
+            ans = ""
+        if ans.strip().lower() in ("y", "yes", "j", "ja"):
+            for f in files:
+                f.unlink()
+            print(f"deleted {len(files)} file(s)", file=sys.stderr)
+        else:
+            gone = False
+            print("files left alone (no longer tracked)", file=sys.stderr)
+    base = e.get("base")
+    for x in ("file", "nfo", "downloaded", "metadata", "is_episode"):
+        e.pop(x, None)
+    e["ignored"] = now_iso()
+    st.log("ignored", url=e.get("url"), file=(stem + ".mkv") if stem else None)
+    print(f"ignored: {e.get('url')}", file=sys.stderr)
+    # the last other video of that name loses its .id ending
+    if base and gone and stem and stem != base:
+        others = [x for kk, x in st.data["episodes"].items()
+                  if kk != k and not x.get("ignored")
+                  and (x.get("base") == base or (x.get("file") or "").startswith(base + ".id"))]
+        if len(others) == 1 and (others[0].get("file") or "").startswith(base + ".id") \
+                and not own_files(base):
+            o = others[0]
+            ostem = o["file"][:-4]
+            for f in own_files(ostem):
+                t = Path(base + f.name[len(ostem):])
+                if not t.exists():
+                    os.rename(f, t)
+                    print(f"renamed: {f.name} -> {t.name}  (the only copy left)", file=sys.stderr)
+            o["file"] = base + ".mkv"
+            if o.get("nfo", "").startswith(ostem):
+                o["nfo"] = base + o["nfo"][len(ostem):]
+            st.log("renamed", url=o.get("url"), file=base + ".mkv", old=ostem + ".mkv",
+                   why="only copy left")
+    st.dirty = True
+    st.save()
+    return 0
+
+
 def purge(a):
     """delete all files of the download NAME (also its .id<id> and .dup
     variants: .mkv, .nfo, -thumb ...) and forget them in .mediathek_mkv.json
@@ -3799,6 +3914,7 @@ def download_many(urls, a):
     ok = 0
     failed = []
     st = getattr(a, "state", None)
+    urls = not_ignored(urls, st)
     shared = shared_files(st) if st else set()
     if not hasattr(a, "collided"):
         a.collided = set()
@@ -3853,7 +3969,7 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,purge,fix-subs,selfupdate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,ignore,purge,fix-subs,selfupdate}")
 
     def epdata_opts(p):
         p.add_argument("--epdata", metavar="FILE",
@@ -3878,7 +3994,8 @@ def main():
         p.add_argument("--dry-run", action="store_true", help="only print what would be done")
 
     def list_opts(p):
-        p.add_argument("index_url")
+        p.add_argument("index_url", nargs="?",
+                       help=f"series/collection page (default: the URL in {FROM_FILE})")
         p.add_argument("--trailers", action="store_true", help="include trailers")
         p.add_argument("--extras", action="store_true",
                        help="ZDF series: also keep videos without episode number")
@@ -3908,6 +4025,9 @@ def main():
     p = sub.add_parser("fix-subs", help="MKV names from stdin: move subtitles that start hours "
                                         "after the video (ARD broadcast time code) back")
     p.add_argument("--dry-run", action="store_true", help="only report OK / NEEDFIX")
+    p = sub.add_parser("ignore", help="never download URL (or file NAME) again; asks whether "
+                                      "to delete its files")
+    p.add_argument("target", metavar="URL|NAME", help="video URL, or file name (with or without .mkv)")
     p = sub.add_parser("purge", help="delete all files of a download NAME (.id/.dup variants, "
                                      ".nfo, images) and forget it, to download it fresh")
     p.add_argument("name", help="file name without .mkv, e.g. F0981.Fünf_Minuten_Himmel.S2016E13")
@@ -3960,6 +4080,8 @@ def main():
         ap.print_help()
         return 2
     a = ap.parse_args()
+    if hasattr(a, "index_url") and not a.index_url:
+        a.index_url = from_file_url()
     a.output = getattr(a, "output", None)
     a.info_json = getattr(a, "info_json", None)
     a.state = State() if a.cmd in ("list-download", "list-download-metadata", "list-download-all",
@@ -3979,12 +4101,15 @@ def main():
         return epdata_rename(a)
     if a.cmd == "purge":
         return purge(a)
+    if a.cmd == "ignore":
+        return ignore(a)
     if a.cmd == "fix-subs":
         return fix_subs(a)
     if a.cmd == "selfupdate":
         return selfupdate(a.yes)
     if a.cmd == "list-title":
-        return list_titles(index_play_urls(a.index_url, a.trailers, a.extras, a.variants), a)
+        return list_titles(not_ignored(index_play_urls(a.index_url, a.trailers, a.extras, a.variants),
+                                       a.state), a)
     if a.cmd == "list-download":
         urls = index_play_urls(a.index_url, a.trailers, a.extras, a.variants)
         if not a.dry_run:
@@ -4041,7 +4166,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 50)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 51)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4099,6 +4224,22 @@ if __name__ == "__main__":
 #                               into .fixsubs.<name>; check the new
 #                               duration (<= video + 120 s), keep mode/owner, os.replace over
 #                               the original (atomic).
+#     list-* commands: INDEX_URL optional, default the first non-comment line
+#                               of 00from.txt in the current directory.
+#     ignore URL|NAME           URL (entry created if unknown) or file name
+#                               (.mkv/.nfo optional; matching file/nfo, else
+#                               base; several videos -> error asking for the
+#                               .id name or URL). Files present (own_files
+#                               of its name + its .nfo): list, ask y/N,
+#                               delete or leave untracked. Drop file/nfo/
+#                               downloaded/metadata, set "ignored", log.
+#                               Ignored URLs are dropped silently from all
+#                               download/metadata/list-title runs and do not
+#                               count for same-name groups. If its files are
+#                               gone and exactly one other non-ignored entry
+#                               of the same base remains, named <base>.id*,
+#                               and no plain <base> files exist: rename its
+#                               files to <base>... and update the entry.
 #     purge NAME [--dry-run] [--yes]: NAME without .mkv; delete every file
 #                               NAME + "." or "-" ... whose longest MKV-name
 #                               prefix is NAME or NAME.id* (or none), remove
