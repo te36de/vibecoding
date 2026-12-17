@@ -2,6 +2,27 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 30
+#   - Series in epdata.xml (episode lists from Wikipedia, default
+#     /usr/local/claude/etc/epdata.xml, --epdata FILE, --no-epdata), e.g.
+#     Tatort, Polizeiruf 110: files are named F<number>.<title>.<SssEee>,
+#     e.g. F1000.Taxi_nach_Leipzig.S2016E32.mkv, title from epdata.xml,
+#     SssEee as TheTVDB numbers it (Tatort: year seasons; Polizeiruf 110:
+#     seasons 1, 2, 3 ...; episodes without number: S00Enn). Episodes without
+#     number get the number aired before + a, b ... (Polizeiruf u3 ->
+#     F0082a). The series is the Mediathek's or the directory's name.
+#     Matching by title, then part, year (title or plot), air date and team
+#     names in the plot; versions (klarer Sprache, Hörfassung, with
+#     subtitles ...) and unmatched videos keep the Mediathek name.
+#   - Their .nfo are Kodi episodes (season/episode, epdata title, airdate,
+#     director, authors; Mediathek title as originaltitle, Mediathek date as
+#     premiered) so the folder can be a TV show with "Local information only".
+#   - New command epdata-rename [--dry-run]: renames earlier downloads in the
+#     current directory (MKV, .nfo, -thumb ...) to the epdata names, using
+#     their .nfo title and plot, converts the .nfo to episodes, updates
+#     .mediathek_mkv.json and writes a basic tvshow.nfo if missing.
+#   - ARD listing also skips "klarer Sprache" and "mit ... Untertiteln".
+#
 # Version 29
 #   - ARD "klare Sprache" (also leichte/einfache Sprache) versions are
 #     skipped like audio description (--variants) in any spelling: any
@@ -291,12 +312,15 @@ Usage:
   mediathek_mkv.py mtvdl-convert FILE.mp4 ... [--dry-run]
                                                   mtv_dl download (+ same-named .srt, .nfo)
                                                   -> .out/Series.SxxEyy.mkv + Kodi .nfo
+  mediathek_mkv.py epdata-rename [--dry-run] [--series NAME]
+                                                  rename downloads in this directory to
+                                                  F<nr>.<title>.<SssEee> from epdata.xml
   mediathek_mkv.py selfupdate [--yes]             compare with the version on GitHub,
                                                   offer to replace this file if newer
   mediathek_mkv.py download [URL] [opts]          download one URL; without URL read
                                                   URLs line by line from stdin
   opts: [-o OUT.mkv] [--info-json INFO.json] [--prefer-codec hevc] [--max-height N]
-        [--keep] [--dry-run]
+        [--keep] [--dry-run] [--epdata FILE] [--no-epdata]
   (-o and --info-json only for a single download)
 
 Existing results are skipped. Work happens in ./.tmp/, the finished MKV is
@@ -304,7 +328,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 29
+VERSION = 30
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1005,7 +1029,7 @@ ARD_SEASON_RE = re.compile(r'/serie/([a-z0-9-]+)/staffel-(\d+)/([A-Za-z0-9_=-]+)
 ARD_VIDEO_RE = re.compile(r'/video/([a-z0-9-]+)/([a-z0-9-]+)/([a-z0-9-]+)/([A-Za-z0-9_=-]+)(?![A-Za-z0-9_=/-])')
 ARD_EP_RE = re.compile(r'-s(\d+)-e(\d+)(?:-([a-z-]+))?$')
 ARD_VARIANT_RE = re.compile(r'(?:^|-)(audiodeskription|mit-gebaerdensprache|gebaerdensprache|'
-                            r'originalversion|omu|klare-sprache|leichte-sprache|einfache-sprache|'
+                            r'originalversion|omu|klarer?-sprache|leichter?-sprache|einfacher?-sprache|'
                             r'hoerfassung)(?:-|$)')
 
 
@@ -1043,7 +1067,8 @@ ARD_API = "https://api.ardmediathek.de/page-gateway"
 ARD_GROUPING_RE = re.compile(r'/(?:serie|sendung)/([a-z0-9-]+)/(?:staffel-\d+/)?(Y3Jp[A-Za-z0-9_=-]+)')
 ARD_SXEY_RE = re.compile(r'\(S(\d+)/E(\d+)\)')
 ARD_VARIANT_TITLE_RE = re.compile(r'Audiodeskription|Gebärdensprache|Originalversion|\bOmU\b|'
-                                  r'Hörfassung|\b(?:klare|leichte|einfache)[\s_-]+Sprache\b', re.I)
+                                  r'Hörfassung|\b(?:klarer?|leichter?|einfacher?)[\s_-]+Sprache\b|'
+                                  r'\bmit\s+\w+\s+Untertitel', re.I)
 
 
 def ard_slug(s):
@@ -1726,8 +1751,18 @@ class State:
 
 
 # ---------------------------------------------------------------- output names
-def output_stem(info, url, ep=None):
-    """(file name without .mkv, [older names]) for a yt-dlp info dict"""
+def output_stem(info, url, ep=None, a=None):
+    """(file name without .mkv, [older names]) for a yt-dlp info dict; series
+    in epdata.xml: F<number>.<title>.<SssEee> (older: the Mediathek name)"""
+    stem, legacy = mediathek_stem(info, url, ep)
+    epd = epdata_for(info, url, a) if not getattr(a, "no_epdata", False) else None
+    if epd:
+        return epdata_stem(epd[1]), [stem] + legacy
+    return stem, legacy
+
+
+def mediathek_stem(info, url, ep=None):
+    """(file name from the Mediathek's title and numbers, [older names])"""
     title = info.get("title") or info.get("id") or "video"
     series, season, episode = ep or episode_info(info, url)
     legacy = [safe_name(title), file_name_v3(title)]
@@ -1742,7 +1777,7 @@ def output_stem(info, url, ep=None):
     return prefix + ("." + file_name(ep_title) if ep_title else ""), legacy
 
 
-INFO_FIELDS = "%(.{id,title,series,season_number,episode_number,webpage_url})j"
+INFO_FIELDS = "%(.{id,title,series,season_number,episode_number,webpage_url,description,timestamp})j"
 
 
 def list_titles(urls, a=None):
@@ -1762,7 +1797,7 @@ def list_titles(urls, a=None):
             err = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}"
             return None, f"{url}: {err}"
         info = json.loads(r.stdout.strip().splitlines()[-1])
-        stem, legacy = output_stem(info, url)
+        stem, legacy = output_stem(info, url, a=a)
         name = stem + ".mkv"
         if Path(name).exists():
             note = "exists"
@@ -1783,6 +1818,255 @@ def list_titles(urls, a=None):
             if note:
                 print(f"   ({note})", file=sys.stderr)
     return 1 if failed else 0
+
+
+# ---------------------------------------------------------------- epdata.xml
+# Episode lists from Wikipedia (generated elsewhere) for series like Tatort or
+# Polizeiruf 110. A video of such a series is named after its epdata.xml
+# episode: F<number>.<title>.<SssEee> (numbering as TheTVDB has it).
+EPDATA_FILE = "/usr/local/claude/etc/epdata.xml"
+# series TheTVDB numbers 1, 2, 3 ... (n-th year with episodes) instead of by year
+EPDATA_ORDINAL_SEASONS = {"polizeiruf110"}
+EPDATA_MONTHS = {"jan": 1, "feb": 2, "mär": 3, "mar": 3, "apr": 4, "mai": 5, "jun": 6,
+                 "jul": 7, "aug": 8, "sep": 9, "okt": 10, "nov": 11, "dez": 12}
+EPDATA_NUMWORDS = {"1": "ein", "2": "zwei", "3": "drei", "4": "vier", "5": "fuenf", "6": "sechs",
+                   "7": "sieben", "8": "acht", "9": "neun", "10": "zehn", "11": "elf", "12": "zwoelf"}
+EPDATA_VARIANT_RE = re.compile(r"\s*\((?:klarer? Sprache|leichte Sprache|einfache Sprache|Hörfassung|"
+                               r"Audiodeskription|mit [^)]*Untertitel\w*|Originalversion|OmU)\)", re.I)
+_epdata_cache = {}
+
+
+def ep_key(s):
+    """compare key: lower case letters and digits; & = und, 1 = ein(s) ..."""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", (s or "").lower().replace("&", " und "))
+    s = s.encode("ascii", "ignore").decode()
+    s = re.sub(r"\b(\d{1,2})\b", lambda m: EPDATA_NUMWORDS.get(m.group(1), m.group(1)), s)
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def ep_date(s):
+    """airdate "1970-11-29", or "24. März 2008 (Das Erste) 13. Jan. 2008 (SF)"
+    (first date counts)"""
+    m = re.match(r"\d{4}-\d\d-\d\d", s or "")
+    if m:
+        return m.group(0)
+    m = re.search(r"(\d{1,2})\. *([A-Za-zä]{3})\S* +(\d{4})", s or "")
+    if m and m.group(2).lower() in EPDATA_MONTHS:
+        return "%s-%02d-%02d" % (m.group(3), EPDATA_MONTHS[m.group(2).lower()], int(m.group(1)))
+    return ""
+
+
+def ep_clean(s):
+    """title as used in file names (as tconvert.py): spaces, - . : ? etc. -> _"""
+    import unicodedata
+    s = re.sub(r"[^\w,!'+&()°]", "_", unicodedata.normalize("NFC", s or ""))
+    return re.sub(r"_+", "_", s).strip("_")
+
+
+def epdata_load(path=None):
+    """{series key: series dict} of epdata.xml; {} if missing. Each series:
+    {"name": "Polizeiruf 110", "eps": [episode dicts]}; episode dicts get
+    "F" (F0082a), "SE" (S1983E04, S00E04, ...), "date", "fulltitle"."""
+    path = path or EPDATA_FILE
+    if path in _epdata_cache:
+        return _epdata_cache[path]
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as e:
+        if path != EPDATA_FILE:
+            print(f"warning: {e}", file=sys.stderr)
+        _epdata_cache[path] = {}
+        return {}
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")        # the file is Latin-1 as its header says
+    root = ET.fromstring(re.sub(r"^\ufeff?\s*<\?xml.*?\?>", "", text, flags=re.S))
+    series = {}
+    for s in root:
+        eps = [dict(x.attrib) for x in s]
+        ep_number(eps, ep_key(s.tag) in EPDATA_ORDINAL_SEASONS)
+        series[ep_key(s.tag)] = {"name": s.tag.replace("_", " "), "tag": s.tag, "eps": eps}
+    _epdata_cache[path] = series
+    return series
+
+
+def ep_number(eps, ordinal=False):
+    """F number and TheTVDB SssEee for each episode of a series:
+    - id starting with a digit: F + at least 4 digits + its letters (184a)
+    - other ids (u3, s2e168a): the number of the numbered episode aired last
+      before it + a, b, c ... (u3 -> F0082a)
+    - season/seasonepisode from epdata.xml if given; otherwise S<year>E<n-th
+      numbered episode of that year by airdate> (ordinal: S<n-th year with
+      episodes>); ids not starting with a digit: S00E<n-th of them by airdate>"""
+    for e in eps:
+        e["id"] = e.get("episode") or e.get("name") or ""
+        e["date"] = ep_date(e.get("airdate"))
+        part = (e.get("titlepart") or "").strip()
+        e["fulltitle"] = (e.get("title") or "") + (
+            (" Teil " + part if re.fullmatch(r"\d{1,2}", part) else " " + part) if part else "")
+    numbered = [e for e in eps if re.match(r"\d", e["id"])]
+    for e in numbered:
+        m = re.match(r"(\d+)(.*)", e["id"])
+        e["F"] = "F%04d%s" % (int(m.group(1)), re.sub(r"\W", "", m.group(2)).lower())
+    used = {e["F"] for e in numbered}
+    dated = sorted((e for e in numbered if e["date"]), key=lambda e: (e["date"], e["F"]))
+    for e in sorted((e for e in eps if not re.match(r"\d", e["id"])), key=lambda e: e["date"] or "9999"):
+        prior = [n for n in dated if e["date"] and n["date"] <= e["date"]]
+        base = "F%04d" % int(re.match(r"\d+", prior[-1]["id"]).group()) if prior else "F0000"
+        for c in "abcdefghijklmnopqrstuvwxyz":
+            if base + c not in used:
+                e["F"] = base + c
+                used.add(e["F"])
+                break
+    years = sorted({e["date"][:4] for e in dated})
+    count = {}
+    for e in dated:
+        if e.get("season", "").isdigit() and e.get("seasonepisode", "").isdigit():
+            continue
+        y = e["date"][:4]
+        count[y] = count.get(y, 0) + 1
+        e["SE"] = ("S%02dE%02d" % (years.index(y) + 1, count[y]) if ordinal else
+                   "S%sE%02d" % (y, count[y]))
+    for e in eps:
+        if e.get("season", "").isdigit() and e.get("seasonepisode", "").isdigit():
+            e["SE"] = "S%02dE%02d" % (int(e["season"]), int(e["seasonepisode"]))
+    specials = sorted((e for e in eps if not re.match(r"\d", e["id"]) and e["date"] and "SE" not in e),
+                      key=lambda e: e["date"])
+    for i, e in enumerate(specials, 1):
+        e["SE"] = "S00E%02d" % i
+
+
+def epdata_series(names, path=None):
+    """the epdata.xml series for the first of names (series name from the
+    Mediathek, directory name ...) that has one, or None"""
+    data = epdata_load(path)
+    for n in names:
+        if n:
+            s = data.get(ep_key(n)) or data.get(ep_key(strip_dir_year(n)))
+            if s:
+                return s
+    return None
+
+
+def ep_base(title):
+    """epdata title without a trailing "- Teil N" (that is the part)"""
+    return re.sub(r"\s*-?\s*Teil\s*\d+\s*$", "", title or "")
+
+
+def epdata_match(series, title, plot="", day=None):
+    """(episode dict, how) of the epdata series for a Mediathek title, or
+    (None, reason). Title may carry "Series: ", "(1)", "(1/2)", "(2023)",
+    "(Hörfassung)" ...; ties are broken by part, year (title, plot "Fernsehfilm
+    Deutschland 2006"), broadcast day and investigator names in the plot."""
+    import difflib
+    if EPDATA_VARIANT_RE.search(title or ""):
+        return None, "another version (" + EPDATA_VARIANT_RE.search(title).group().strip(" ()") + ")"
+    t = title or ""
+    t = re.sub(r"^\s*" + re.escape(series["name"]) + r"\s*[:\-–|]\s*", "", t, flags=re.I)
+    part = year = None
+    m = re.search(r"\s*(?:\((\d)(?:/\d)?\)|-?\s*Teil\s*(\d))\s*$", t)
+    if m:
+        part, t = m.group(1) or m.group(2), t[:m.start()]
+    m = re.search(r"\s*\(((?:19|20)\d\d)\)\s*$", t)
+    if m:
+        year, t = m.group(1), t[:m.start()]
+    idx = {}
+    for e in series["eps"]:
+        idx.setdefault(ep_key(ep_base(e.get("title"))), []).append(e)
+    hits, how = idx.get(ep_key(t), []), "title"
+    if not hits:
+        close = difflib.get_close_matches(ep_key(t), list(idx), n=2, cutoff=0.85)
+        if len(close) == 1:
+            hits, how = idx[close[0]], "similar title"
+    plot = plot or ""
+    py = re.search(r"(?:[Ff]ilm|Krimi)[^0-9\n]{0,30}((?:19|20)\d\d)", plot)
+
+    def narrow(h, pred, what):
+        nonlocal how
+        h2 = [e for e in h if pred(e)]
+        if len(h) > 1 and 0 < len(h2) < len(h):
+            how += " + " + what
+            return h2
+        return h
+
+    if part:
+        hits = narrow(hits, lambda e: e.get("titlepart") == part or
+                      re.search(r"Teil\s*%s\s*$" % part, e.get("title") or ""), "part")
+    if year:
+        hits = narrow(hits, lambda e: e["date"][:4] == year or e.get("titleyear") == year, "year")
+    if py:
+        hits = narrow(hits, lambda e: e["date"][:4] in (py.group(1), str(int(py.group(1)) + 1)),
+                      "year in plot")
+    if day:
+        hits = narrow(hits, lambda e: e["date"] == day, "air date")
+    hits = narrow(hits, lambda e: any(n in plot for n in re.findall(r"[A-ZÄÖÜ][a-zäöüß]{3,}",
+                                                                    e.get("team") or "")), "team")
+    if len(hits) == 1:
+        return hits[0], how
+    if hits:
+        return None, "ambiguous: " + ", ".join(h["F"] for h in hits)
+    return None, "no such title in epdata.xml"
+
+
+def epdata_stem(e):
+    """F1231.Nichts_als_die_Wahrheit_Teil_1.S2023E05"""
+    return ".".join(x for x in (e["F"], ep_clean(e["fulltitle"]), e.get("SE")) if x)
+
+
+def epdata_for(info, url, a=None):
+    """(series, episode) from epdata.xml for a yt-dlp info dict, or None.
+    The series is the Mediathek's series name or the current directory's."""
+    path = getattr(a, "epdata", None)
+    s = epdata_series([info.get("series"), current_dir_name()], path)
+    if not s:
+        return None
+    day = None
+    if info.get("timestamp"):
+        import datetime
+        day = datetime.datetime.fromtimestamp(info["timestamp"]).strftime("%Y-%m-%d")
+    e, how = epdata_match(s, info.get("title") or "", info.get("description") or "", day)
+    if not e:
+        print(f"note: {s['name']}: {info.get('title')!r}: {how}; Mediathek name used", file=sys.stderr)
+        return None
+    return s, e
+
+
+def ep_season_episode(e):
+    m = re.match(r"S(\d+)E(\d+)", e.get("SE") or "")
+    return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+
+def epdata_nfo(root, s, e):
+    """turn a movie/episode .nfo element into an episodedetails one for the
+    epdata episode, keeping everything it had (Mediathek title as
+    originaltitle, Mediathek date as premiered)"""
+    root.tag = "episodedetails"
+    old_title = root.findtext("title")
+    for tag in ("title", "showtitle", "season", "episode", "aired", "director", "credits"):
+        for x in root.findall(tag):
+            root.remove(x)
+    if old_title and not root.findtext("originaltitle"):
+        o = ET.Element("originaltitle")
+        o.text = old_title
+        root.insert(0, o)
+    season, episode = ep_season_episode(e)
+    new = []
+    for tag, text in (("title", e["fulltitle"]), ("showtitle", s["name"]),
+                      ("season", season), ("episode", episode), ("aired", e["date"])):
+        if text not in (None, ""):
+            x = ET.Element(tag)
+            x.text = str(text)
+            new.append(x)
+    for i, x in enumerate(new):
+        root.insert(i, x)
+    sub_el(root, "director", e.get("director"))
+    for au in re.split(r"\s*(?:,|\bund\b)\s*", e.get("author") or ""):
+        sub_el(root, "credits", au.strip())
+    if not any(u.get("type") == "epdata" for u in root.findall("uniqueid")):
+        sub_el(root, "uniqueid", e["F"], type="epdata")
+    return root
 
 
 # ---------------------------------------------------------------- Kodi metadata
@@ -1886,12 +2170,18 @@ def write_metadata(url, a, dest_dir=Path(".")):
     <name>-poster / <name>-fanart"""
     info = ytdlp_meta(url)
     series, season, episode = episode_info(info, url)
-    stem, _ = output_stem(info, url, (series, season, episode))
+    epd = epdata_for(info, url, a) if not getattr(a, "no_epdata", False) else None
+    if epd:
+        stem = epdata_stem(epd[1])
+        series = epd[0]["name"]
+        season, episode = ep_season_episode(epd[1])
+    else:
+        stem, _ = mediathek_stem(info, url, (series, season, episode))
     nfo = dest_dir / (stem + ".nfo")
     title = info.get("title") or stem
     studio = info.get("channel") or STUDIO.get((info.get("extractor_key") or "").lower())
     land, port = pick_images(info)
-    is_episode = season is not None and episode is not None
+    is_episode = bool(epd) or (season is not None and episode is not None)
     result = {"series": series, "studio": studio, "land": land, "port": port,
               "is_episode": is_episode, "url": info.get("webpage_url") or url,
               "nfo": nfo.name, "file": stem + ".mkv", "written": False}
@@ -1908,7 +2198,8 @@ def write_metadata(url, a, dest_dir=Path(".")):
     runtime = round(info["duration"] / 60) if info.get("duration") else None
     mpaa = f"FSK {info['age_limit']}" if info.get("age_limit") is not None else None
     if a.dry_run:
-        kind = f"episode S{season:02d}E{episode:02d}" if is_episode else "movie"
+        kind = (f"episode {epd[1].get('SE') or 'without number'}" if epd else
+                f"episode S{season:02d}E{episode:02d}" if is_episode else "movie")
         print(f"{nfo}  ({kind}; images: {'16:9' if land else '-'}, {'portrait' if port else '-'})")
         return result
 
@@ -1924,6 +2215,9 @@ def write_metadata(url, a, dest_dir=Path(".")):
     sub_el(root, "aired" if is_episode else "premiered", day)
     sub_el(root, "studio", studio)
     sub_el(root, "uniqueid", info.get("id"), type=(studio or "mediathek").lower(), default="true")
+    if epd:
+        sub_el(root, "premiered", day)
+        epdata_nfo(root, epd[0], epd[1])
     # images first: if one fails (after retries) nothing is written, the
     # episode counts as failed and the next run tries again; a permanently
     # missing image (HTTP 4xx) is only a warning
@@ -2172,7 +2466,7 @@ def download_one(url, a):
         if a.output:
             out = Path(a.output)
         else:
-            stem, legacy = output_stem(info, url, (series, season, episode))
+            stem, legacy = output_stem(info, url, (series, season, episode), a)
             out = dest_dir / (stem + ".mkv")
             # older naming schemes: rename instead of downloading again
             for old in (dest_dir / (n + ".mkv") for n in legacy):
@@ -2660,6 +2954,91 @@ def mtvdl_convert(files, a):
 
 
 # ---------------------------------------------------------------- selfupdate
+def epdata_rename(a):
+    """rename downloads in the current directory (MKV and everything sharing
+    its name: .nfo, -thumb.jpg, -poster ...) to the epdata.xml naming, using
+    the title and plot of their .nfo (else the file name); .nfo files become
+    Kodi episodes; .mediathek_mkv.json follows"""
+    s = epdata_series([getattr(a, "series", None), current_dir_name()], a.epdata)
+    if not s:
+        sys.exit(f"no epdata.xml series for {getattr(a, 'series', None) or current_dir_name()!r} "
+                 f"in {a.epdata or EPDATA_FILE}")
+    print(f"series: {s['name']}", file=sys.stderr)
+    files = sorted(p.name for p in Path(".").iterdir() if p.is_file() and not p.name.startswith("."))
+    stems = [f[:-4] for f in files if f.endswith(".mkv")]
+    owner = {}                          # file -> longest MKV stem it starts with
+    for f in files:
+        best = max((st for st in stems if f.startswith(st) and f[len(st):len(st) + 1] in (".", "-")),
+                   key=len, default=None)
+        if best:
+            owner.setdefault(best, []).append(f)
+    st = State() if Path(STATE_FILE).exists() else None
+    by_file = {}
+    if st:
+        for k, e in st.data["episodes"].items():
+            if e.get("file"):
+                by_file[e["file"]] = e
+    plan, taken, n_skip = [], set(files), 0
+    for stem in stems:
+        if re.match(r"F\d{4}", stem):
+            continue
+        nfo = Path(stem + ".nfo")
+        root = None
+        title, plot = None, ""
+        if nfo.exists():
+            try:
+                root = ET.parse(nfo).getroot()
+                title, plot = root.findtext("title"), root.findtext("plot") or ""
+            except ET.ParseError as e:
+                print(f"warning: {nfo}: {e}", file=sys.stderr)
+        if not title:
+            title = stem.replace(".", " - ").replace("_", " ")
+        e, how = epdata_match(s, title, plot)
+        if not e:
+            print(f"keep:   {stem}.mkv  ({how})", file=sys.stderr)
+            n_skip += 1
+            continue
+        new = epdata_stem(e)
+        moves = [(f, new + f[len(stem):]) for f in owner.get(stem, [])]
+        clash = [t for _, t in moves if t in taken]
+        if clash:
+            print(f"keep:   {stem}.mkv  ({clash[0]} exists)", file=sys.stderr)
+            n_skip += 1
+            continue
+        taken.update(t for _, t in moves)
+        plan.append((stem, new, moves, root, e, how))
+        print(f"rename: {stem}.mkv -> {new}.mkv" + (f"  ({how})" if how != "title" else ""))
+    if a.dry_run:
+        print(f"=== {len(plan)} to rename, {n_skip} kept (dry run, nothing changed)", file=sys.stderr)
+        return 0
+    import collections
+    studios = collections.Counter()
+    for stem, new, moves, root, e, how in plan:
+        for f, t in moves:
+            os.rename(f, t)
+        if root is not None:
+            studios[root.findtext("studio")] += 1
+            write_xml(new + ".nfo", epdata_nfo(root, s, e))
+        if st:
+            se = by_file.get(stem + ".mkv")
+            if se:
+                se["file"] = new + ".mkv"
+                if root is not None:
+                    se["nfo"], se["is_episode"] = new + ".nfo", True
+            st.log("renamed", file=new + ".mkv", old=stem + ".mkv", how="epdata " + how)
+            st.dirty = True
+    if plan and not Path("tvshow.nfo").exists():
+        t = ET.Element("tvshow")            # no plot: the next metadata run renews it
+        sub_el(t, "title", s["name"])
+        sub_el(t, "studio", next((x for x, _ in studios.most_common() if x), "ARD"))
+        write_xml("tvshow.nfo", t)
+        print("wrote: tvshow.nfo", file=sys.stderr)
+    if st:
+        st.save()
+    print(f"=== {len(plan)} renamed, {n_skip} kept", file=sys.stderr)
+    return 0
+
+
 def selfupdate(assume_yes=False):
     """compare with the version on GitHub; after approval replace this file"""
     import urllib.error
@@ -2754,7 +3133,12 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-metadata,mtvdl-convert,selfupdate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-metadata,mtvdl-convert,epdata-rename,selfupdate}")
+
+    def epdata_opts(p):
+        p.add_argument("--epdata", metavar="FILE",
+                       help=f"episode data of series like Tatort (default {EPDATA_FILE})")
+        p.add_argument("--no-epdata", action="store_true", help="name files after the Mediathek only")
 
     def dl_opts(p):
         p.add_argument("--prefer-codec", default="hevc",
@@ -2768,6 +3152,7 @@ def main():
         p.add_argument("--refresh", action="store_true",
                        help=f"ignore what {STATE_FILE} knows, ask yt-dlp again")
         p.add_argument("--keep", action="store_true", help="keep the temporary work directory")
+        epdata_opts(p)
         p.add_argument("--dry-run", action="store_true", help="only print what would be done")
 
     def list_opts(p):
@@ -2792,6 +3177,11 @@ def main():
                                              "into .out/Series.SxxEyy.mkv + Kodi .nfo")
     p.add_argument("files", nargs="+", help="mtv_dl .mp4 files in the current directory")
     p.add_argument("--dry-run", action="store_true", help="only print what would be done")
+    p = sub.add_parser("epdata-rename", help="rename downloads in this directory to the epdata.xml "
+                                             "names F<nr>.<title>.<SssEee> (+ .nfo as episodes)")
+    p.add_argument("--series", help="epdata.xml series (default: the directory name)")
+    p.add_argument("--dry-run", action="store_true", help="only print what would be renamed")
+    epdata_opts(p)
     p = sub.add_parser("selfupdate", help="update this script from GitHub (asks first)")
     p.add_argument("--yes", action="store_true", help="update without asking")
     def meta_opts(p):
@@ -2800,6 +3190,7 @@ def main():
         p.add_argument("--dry-run", action="store_true", help="only print what would be written")
         p.add_argument("--refresh", action="store_true",
                        help=f"ignore what {STATE_FILE} knows, ask yt-dlp again")
+        epdata_opts(p)
     p = sub.add_parser("list-download-metadata",
                        help="write Kodi .nfo and image files for all videos of an index page")
     list_opts(p)
@@ -2844,6 +3235,8 @@ def main():
         return list_validate(a.print_current)
     if a.cmd == "mtvdl-convert":
         return mtvdl_convert(a.files, a)
+    if a.cmd == "epdata-rename":
+        return epdata_rename(a)
     if a.cmd == "selfupdate":
         return selfupdate(a.yes)
     if a.cmd == "list-title":
@@ -2897,7 +3290,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 29)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 30)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3203,6 +3596,47 @@ if __name__ == "__main__":
 #   is gone, warn "seemingly deleted" and do not fetch it again. list-title
 #   prints known names without yt-dlp. --refresh ignores the state. Not in
 #   --dry-run.
+#
+# Prompt 6c (epdata.xml series names):
+#   epdata.xml (default /usr/local/claude/etc/epdata.xml, --epdata FILE,
+#   --no-epdata; Latin-1 as its header says, UTF-8 accepted; tags are series
+#   names with _ for spaces; <episodes episode= title= airdate= [titlepart=
+#   titleyear= season= seasonepisode= team= director= author=]>). If the
+#   Mediathek's series name or the current directory name (without a
+#   trailing year) is a series there, name downloads and .nfo
+#   F<number>.<title>.<SssEee>:
+#   - number: episode ids starting with a digit: at least 4 digits plus
+#     their letters (184a -> F0184a); other ids (u3, s2e168a): the number of
+#     the numbered episode aired last before it + a, b, c ... (Polizeiruf u3
+#     -> F0082a, Tatort s2e168a -> F0168a); never reuse a number.
+#   - title: epdata title, titlepart 1/2 as " Teil 1", other titleparts
+#     appended; in file names everything but letters, digits and ,!'+&()°
+#     becomes _, runs of _ one _ (as tconvert.py).
+#   - SssEee as TheTVDB: season/seasonepisode if given, else S<airdate
+#     year>E<n-th numbered episode of that year by airdate (ties: number)>;
+#     Polizeiruf 110 (EPDATA_ORDINAL_SEASONS) uses S<n-th year with
+#     episodes> two-digit; ids not starting with a digit get S00E<n-th of
+#     them by airdate>; no airdate: no SssEee. Airdates may be free text
+#     like "24. März 2008 (Das Erste) 13. Jan. 2008 (SF)": first date.
+#   - matching: drop "Series: " prefix, "(1)", "(1/2)", "Teil 1" (part),
+#     "(2023)" (year); compare letters/digits only with & = und and 1-12 as
+#     words (4 Finger = Vier Finger); epdata "X - Teil 1" counts as X; else
+#     a unique close match (difflib 0.85); several hits: narrow by part,
+#     year, "Film ... 2006" in the plot (or a year later), air date = the
+#     Mediathek date, team surnames in the plot. Versions (klarer Sprache,
+#     leichte Sprache, Hörfassung, Audiodeskription, mit ... Untertiteln,
+#     Originalversion, OmU) and non-matches keep the Mediathek name (note).
+#   - .nfo: episodedetails with title (epdata), showtitle, season, episode,
+#     aired (epdata), originaltitle (Mediathek title), premiered (Mediathek
+#     date), director, credits (authors), uniqueid type epdata, plus all
+#     usual fields; tvshow.nfo for the series.
+#   - epdata-rename [--dry-run] [--series]: for *.mkv in the current
+#     directory not yet named F<digits>, match by its .nfo title and plot
+#     (else the file name), rename the MKV and all files starting with its
+#     name + "." or "-" (longest MKV name wins), keep files whose new name
+#     exists, rewrite the .nfo as episode (keeping all fields), update file/
+#     nfo/is_episode in .mediathek_mkv.json and log "renamed", write a
+#     tvshow.nfo with title and the most common studio if missing.
 #
 # Prompt 7:
 #   Add a changelog comment at the top (numeric versions) and this prompt

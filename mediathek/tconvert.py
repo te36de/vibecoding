@@ -2,6 +2,16 @@
 # ============================================================================
 # tconvert.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 4
+#   - New names F<number>.<title>.<SssEee>: SssEee as TheTVDB numbers the
+#     episode (year seasons for Tatort, seasons 1, 2, 3 ... for Polizeiruf
+#     110, S00Enn for episodes without number), so Kodi recognises the files.
+#   - Episodes without number get the number of the episode aired before
+#     them + a, b, c ...: Polizeiruf u3 -> F0082a (was F0003u); Tatort
+#     s2e168a stays F0168a.
+#   - epdata.xml titlepart 1, 2 becomes part of the title: _Teil_1 (was .1).
+#   - Default epdata.xml is now /usr/local/claude/etc/epdata.xml.
+#
 # Version 3
 #   - Renamed from tconvert to tconvert.py like the other scripts.
 #
@@ -19,7 +29,7 @@
 #   tconvert.py doit    create the hard links in ./.out
 #   tconvert.py selfupdate [--yes]   update this script from GitHub
 #
-# "Koeln/Verdammt S2008E02-thumb.jpg"  ->  ".out/F0687.Verdammt-thumb.jpg"
+# "Koeln/Verdammt S2008E02-thumb.jpg"  ->  ".out/F0687.Verdammt.S2008E02-thumb.jpg"
 #
 # Only needs the Python 3 standard library. See "Rules" below for details.
 #
@@ -32,10 +42,15 @@
 #              All files starting with the name of the recording belong to it
 #              and keep their ending: .mp4 .nfo -thumb.jpg .mp4-DELETE ...
 #              Hidden files and directories (.actors, .out) are ignored.
-#   New name   F<4 digit episode>.<title>[.<part>][.<variant>]<ending>
-#              Title is from epdata.xml. Spaces and - . : ? etc. become _,
-#              multiple _ become one. Special episodes: s2e168a -> F0168a,
-#              u3 -> F0003u.
+#   New name   F<4 digit episode>.<title>.<SssEee>[.<variant>]<ending>
+#              Title is from epdata.xml, titlepart 1, 2 ... as _Teil_1 ...
+#              Spaces and - . : ? etc. become _, multiple _ become one.
+#              Episodes without number get the number of the episode aired
+#              before them + a, b ...: Polizeiruf u3 -> F0082a, Tatort s2e168a
+#              -> F0168a. SssEee is TheTVDB's numbering: season/seasonepisode
+#              from epdata.xml, else year + n-th episode of the year
+#              (Polizeiruf 110: n-th year with episodes), S00Enn for episodes
+#              without number.
 #   Variant    CH for Swiss German, v2, v3 ... for further copies of an episode.
 #   Safety     Originals are never changed, existing files never overwritten.
 
@@ -48,9 +63,11 @@ import sys
 import unicodedata
 import xml.etree.ElementTree as ET
 
-VERSION = 3
+VERSION = 4
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/tconvert.py"
-EPDATA = "/usr/local/media/etc/epdata.xml"
+EPDATA = "/usr/local/claude/etc/epdata.xml"
+# series TheTVDB numbers 1, 2, 3 ... (n-th year with episodes) instead of by year
+ORDINAL_SEASONS = {"polizeiruf110"}
 OUT = b".out"
 MEDIA = ".mp4"
 
@@ -121,12 +138,12 @@ def load_series(path, dirname):
     for name in names:
         for s in root:
             if key(name) and key(s.tag) == key(name):
-                return s.tag, load_episodes(s)
+                return s.tag, load_episodes(s, key(s.tag) in ORDINAL_SEASONS)
     die('directory "%s" does not match any series in %s\nKnown series: %s' %
         (dirname, path, ", ".join(s.tag for s in root)))
 
 
-def load_episodes(series):
+def load_episodes(series, ordinal=False):
     eps = []
     for x in series:
         e = Episode()
@@ -140,18 +157,52 @@ def load_episodes(series):
         e.seasonep = x.get("seasonepisode") or ""
         eps.append(e)
 
-    # Four digit episode numbers, normal episodes first so they never change
-    used = set()
-    for e in sorted(eps, key=lambda e: not e.main):
-        m = re.match(r"(?:s\d+e|(u))?(\d+)([a-z]*)$", e.id)
-        if m:
-            e.num = "%04d%s%s" % (int(m.group(2)), m.group(3), m.group(1) or "")
-        else:
-            e.num = re.sub(r"\W+", "_", e.id)
-        while e.num in used:
-            e.num += "s"
-        used.add(e.num)
+    number(eps, ordinal)
     return eps
+
+
+def number(eps, ordinal=False):
+    """e.num (F number without F), e.se (TheTVDB SssEee) and e.fulltitle:
+    - id starting with a digit: at least 4 digits + its letters (184a)
+    - other ids (u3, s2e168a): number of the numbered episode aired last
+      before it + a, b, c ... (u3 -> 0082a)
+    - SssEee: season/seasonepisode from epdata.xml if given, else the year
+      and the n-th numbered episode of that year by airdate (ordinal series:
+      S<n-th year with episodes>); ids not starting with a digit: S00E<n-th
+      of them by airdate>
+    - titlepart 1, 2 ... becomes " Teil 1" ..., other titleparts (years) are
+      appended as they are"""
+    for e in eps:
+        e.fulltitle = e.title + ((" Teil " if re.fullmatch(r"\d{1,2}", e.part) else " ") + e.part
+                                 if e.part else "")
+        e.se = ""
+    numbered = [e for e in eps if re.match(r"\d", e.id)]
+    for e in numbered:
+        m = re.match(r"(\d+)(.*)", e.id)
+        e.num = "%04d%s" % (int(m.group(1)), re.sub(r"\W", "", m.group(2)).lower())
+    used = {e.num for e in numbered}
+    dated = sorted((e for e in numbered if e.date), key=lambda e: (e.date, e.num))
+    for e in sorted((e for e in eps if not re.match(r"\d", e.id)),
+                    key=lambda e: e.date or "9999"):
+        prior = [n for n in dated if e.date and n.date <= e.date]
+        base = "%04d" % int(re.match(r"\d+", prior[-1].id).group()) if prior else "0000"
+        e.num = next(base + c for c in "abcdefghijklmnopqrstuvwxyz" if base + c not in used)
+        used.add(e.num)
+    years = sorted({e.year for e in dated})
+    count = collections.Counter()
+    for e in dated:
+        if e.season.isdigit() and e.seasonep.isdigit():
+            continue
+        count[e.year] += 1
+        e.se = ("S%02dE%02d" % (years.index(e.year) + 1, count[e.year]) if ordinal
+                else "S%sE%02d" % (e.year, count[e.year]))
+    for e in eps:
+        if e.season.isdigit() and e.seasonep.isdigit():
+            e.se = "S%02dE%02d" % (int(e.season), int(e.seasonep))
+    specials = sorted((e for e in eps if not re.match(r"\d", e.id) and e.date and not e.se),
+                      key=lambda e: e.date)
+    for i, e in enumerate(specials, 1):
+        e.se = "S00E%02d" % i
 
 
 def clean_title(s):
@@ -279,7 +330,7 @@ def name_all(recs):
         # best matching title is the main copy, others are v2, v3 ...
         g.sort(key=lambda r: (-similar(r.title, r.ep.title), r.path))
         for i, r in enumerate(g):
-            parts = ["F" + num, clean_title(r.ep.title), r.ep.part, variant,
+            parts = ["F" + num, clean_title(r.ep.fulltitle), r.ep.se, variant,
                      "v%d" % (i + 1) if i else ""]
             r.new = ".".join(p for p in parts if p)
             r.copy = i > 0
