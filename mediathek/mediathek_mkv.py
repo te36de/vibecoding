@@ -2,6 +2,15 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 49
+#   - Subtitles with stray cues before the programme start (e.g. two cues at
+#     8:31, the rest from 10:00:00): the hours to subtract are now those
+#     under which most cues fall within the video (not the first cue's), and
+#     cues still outside the video are dropped (download, mtvdl-convert,
+#     fix-subs). fix-subs: files whose subtitles reach beyond the video need
+#     fixing; packets are moved with setts and dropped with noise=drop
+#     (ffmpeg 6+), everything else copied.
+#
 # Version 48
 #   - fix-subs reads the MKV names from stdin (find ... | mediathek_mkv.py
 #     fix-subs [--dry-run]) and prints OK / NEEDFIX / FIXED <file>, as the
@@ -463,7 +472,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 48
+VERSION = 49
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -662,19 +671,31 @@ def ass_color(rgb):
     return f"&H{rgb[4:6]}{rgb[2:4]}{rgb[0:2]}&"
 
 
+def hour_offset(starts, duration):
+    """whole hours to subtract from subtitle times (broadcast time code like
+    10:00:00 instead of 0): the offset under which most cues fall within the
+    video; 0 if the cues already fit"""
+    if not starts or not duration:
+        return 0
+    fits = lambda off: sum(1 for t in starts if -1 <= t - off <= duration + 60)
+    best = max({0} | {int(t // 3600) * 3600 for t in starts}, key=lambda off: (fits(off), -off))
+    return best if fits(best) > fits(0) else 0
+
+
 def shift_events(events, duration):
-    """subtitles that start after the end of the video (broadcast time code
-    like 10:00:00 instead of 0) are moved back by whole hours; players
-    otherwise see an 11 hour file and cannot seek"""
-    if not events or not duration:
+    """subtitles with a broadcast time code are moved back by whole hours
+    (players otherwise see an 11 hour file and cannot seek); cues that are
+    still outside the video afterwards (strays before the programme start)
+    are dropped"""
+    off = hour_offset([ev[0] for ev in events], duration)
+    if not off:
         return events
-    first = min(ev[0] for ev in events)
-    if first < max(duration, 1800):
-        return events
-    off = int(first // 3600) * 3600
-    print(f"note: subtitles start at {first:.0f}s, after the video's end: moved back "
-          f"{off // 3600} h", file=sys.stderr)
-    return [(max(b - off, 0), max(e - off, 0)) + tuple(rest) for b, e, *rest in events]
+    out = [(max(b - off, 0), max(e - off, 0)) + tuple(rest) for b, e, *rest in events
+           if -1 <= b - off <= duration + 60]
+    print(f"note: subtitle times moved back {off // 3600} h (broadcast time code)"
+          + (f", {len(events) - len(out)} cue(s) outside the video dropped"
+             if len(out) < len(events) else ""), file=sys.stderr)
+    return out
 
 
 def ttml_time(t, fps):
@@ -3504,36 +3525,40 @@ def fix_subs(a):
         stream.buffer.flush()
 
     def check(p):
+        """(video duration, streams, {subtitle index: (offset, all cue starts)})"""
         vdur = media_duration(p, "v:0")
         r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                            "stream=index,codec_type:stream_disposition", "-of", "json", str(p)],
+                            "stream=index,codec_type,codec_name:stream_disposition", "-of", "json", str(p)],
                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         streams = json.loads(r.stdout or "{}").get("streams", [])
         if not vdur or not streams:
             raise RuntimeError("cannot read it")
-        shifts = {}
+        need = {}
         for st in streams:
             if st.get("codec_type") != "subtitle":
                 continue
-            # MKV stores no start time per track: take the first packet's
             r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(st["index"]),
-                                "-show_entries", "packet=pts_time", "-read_intervals", "%+#1",
-                                "-of", "csv=p=0", str(p)], capture_output=True, text=True,
-                               encoding="utf-8", errors="replace")
-            try:
-                start = float((r.stdout.split() or ["x"])[0].strip(","))
-            except ValueError:
-                continue
-            if start >= max(vdur, 1800):
-                shifts[st["index"]] = int(start // 3600) * 3600
-        return vdur, streams, shifts
+                                "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(p)],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+            starts = []
+            for x in r.stdout.split():
+                try:
+                    starts.append(float(x.strip(",")))
+                except ValueError:
+                    pass
+            if any(t > vdur + 60 for t in starts):
+                need[st["index"]] = (hour_offset(starts, vdur), starts)
+        return vdur, streams, need
 
-    def fix(p, vdur, streams, shifts):
+    def fix(p, vdur, streams, need):
+        """subtitle packets moved back by whole hours (setts), packets still
+        outside the video dropped (noise=drop), everything copied"""
         tmp = p.with_name(".fixsubs." + p.name)
+        keep = vdur + 60
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                "-i", str(p), "-map", "0", "-c", "copy"]
-        for i, off in shifts.items():
-            cmd += [f"-bsf:{i}", f"setts=ts=PTS-{off}/TB"]
+        for i, (off, starts) in need.items():
+            cmd += [f"-bsf:{i}", f"setts=ts=PTS-{off}/TB,noise=drop=lt(pts\\,-1/tb)+gt(pts*tb\\,{keep:.0f})"]
         for st in streams:                  # keep default/forced/... as they are
             flags = [k for k, v in (st.get("disposition") or {}).items() if v == 1]
             cmd += [f"-disposition:{st['index']}", "+".join(flags) or "0"]
@@ -3559,13 +3584,13 @@ def fix_subs(a):
             continue
         p = Path(name)
         try:
-            vdur, streams, shifts = check(p)
-            if not shifts:
+            vdur, streams, need = check(p)
+            if not need:
                 out("OK", name)
             elif a.dry_run:
                 out("NEEDFIX", name)
             else:
-                fix(p, vdur, streams, shifts)
+                fix(p, vdur, streams, need)
                 out("FIXED", name)
         except Exception as e:
             sys.stderr.flush()
@@ -4009,7 +4034,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 48)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 49)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4044,21 +4069,28 @@ if __name__ == "__main__":
 #                               video; drop "skip: ..." lines; the final
 #                               "=== N ok" line adds "(K skipped quietly)".
 #     Subtitle times: subtract TTML ebuttm:documentStartOfProgramme (e.g.
-#                               10:00:00:00); then if the first cue starts
-#                               at or after max(video duration, 1800 s)
-#                               shift all cues back by whole hours (note).
-#     fix-subs [--dry-run]: MKV names from stdin (raw bytes, os.fsdecode, any
-#                               encoding); print OK / NEEDFIX (dry run) /
-#                               FIXED <name> (name bytes as given), errors
-#                               as ERROR <name>: ... on stderr. ffprobe video duration (stream
-#                               DURATION tag) and each subtitle stream's
-#                               first packet time (MKV start_time is 0); for
-#                               subtitle streams starting >= max(duration,
-#                               1800 s): ffmpeg -map 0 -c copy with
-#                               -bsf:<index> setts=ts=PTS-<whole hours>/TB
-#                               into .fixsubs.<name>, check the new duration,
-#                               keep mode/owner, os.replace over the original
-#                               (atomic); ok/fix lines.
+#                               10:00:00:00); then offset = the whole-hour
+#                               value (from the cues' floor hours, or 0)
+#                               under which most cues lie in -1 s .. video
+#                               end + 60 s; if better than 0 subtract it and
+#                               drop cues still outside (stray cues before
+#                               the programme start, e.g. at 8:31) (note).
+#     fix-subs [--dry-run]: MKV names from stdin (raw bytes, os.fsdecode,
+#                               any encoding); print OK / NEEDFIX (dry run)
+#                               / FIXED <name> (name bytes as given), errors
+#                               as ERROR <name>: ... on stderr. Video
+#                               duration from ffprobe (stream DURATION tag);
+#                               a file needs fixing if any subtitle packet
+#                               starts after video end + 60 s; offset per
+#                               track as above from all its packet times;
+#                               ffmpeg -map 0 -c copy -bsf:<i> "setts=ts=
+#                               PTS-<off>/TB,noise=drop=lt(pts\,-1/tb)+
+#                               gt(pts*tb\,<end>)" (no text round trip:
+#                               ffmpeg's ASS writer clips times at
+#                               9:59:59.99), dispositions per stream kept,
+#                               into .fixsubs.<name>; check the new
+#                               duration, keep mode/owner, os.replace over
+#                               the original (atomic).
 #     purge NAME [--dry-run] [--yes]: NAME without .mkv; delete every file
 #                               NAME + "." or "-" ... whose longest MKV-name
 #                               prefix is NAME or NAME.id* (or none), remove
