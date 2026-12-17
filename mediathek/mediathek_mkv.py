@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 54
+#   - --ov-lang is remembered in .mediathek_mkv.json ("settings": {"ov_lang"})
+#     and used by later commands in that directory without --ov-lang; giving
+#     --ov-lang again replaces it (not with --dry-run). Default still eng.
+#
 # Version 53
 #   - ZDF and ARTE listings print the same summary line as ARD:
 #     "zdf|arte: <title>: N videos listed; numbered: S seasons, E episodes;
@@ -512,7 +517,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 53
+VERSION = 54
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2025,7 +2030,8 @@ class State:
     series   {index URL: {"episodes": [video keys], "updated": time}}
     episodes {video key: {"url", "file" (MKV name), "nfo", "is_episode",
                           "downloaded" (time), "metadata" (time)}}
-    log      [{"time", "event", ...}]"""
+    log      [{"time", "event", ...}]
+    settings {"ov_lang": remembered --ov-lang}"""
 
     def __init__(self, path=STATE_FILE):
         self.path = Path(path)
@@ -4050,8 +4056,9 @@ def main():
                        help="preferred video codec at equal resolution: hevc (default), avc1, "
                             "av01, vp9 or a vcodec prefix")
         p.add_argument("--max-height", type=int, help="limit video resolution, e.g. 1080")
-        p.add_argument("--ov-lang", default="eng",
-                       help="ARD: language of the original version's audio (default eng)")
+        p.add_argument("--ov-lang",
+                       help="ARD: language of the original version's audio (ISO 639-2, e.g. "
+                            f"fra); remembered in {STATE_FILE}, default eng")
         p.add_argument("--no-ov", action="store_true",
                        help="ARD: do not add the original version's audio")
         p.add_argument("--refresh", action="store_true",
@@ -4159,6 +4166,17 @@ def main():
                                    "download-all",
                                    "list-title",
                                    "download", "download-metadata") else None
+    if hasattr(a, "ov_lang"):               # remembered per directory
+        settings = a.state.data.setdefault("settings", {}) if a.state else {}
+        if a.ov_lang:
+            a.ov_lang = a.ov_lang.strip().lower()
+            if a.state and settings.get("ov_lang") != a.ov_lang and not getattr(a, "dry_run", False):
+                print(f"ov-lang: {a.ov_lang} (remembered in {STATE_FILE})", file=sys.stderr)
+                settings["ov_lang"] = a.ov_lang
+                a.state.dirty = True
+                a.state.save()
+        else:
+            a.ov_lang = settings.get("ov_lang") or "eng"
 
     if a.cmd == "list":
         for u in index_play_urls(a.index_url, a.trailers, a.extras, a.variants):
@@ -4237,7 +4255,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 53)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 54)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4492,7 +4510,9 @@ if __name__ == "__main__":
 #   same title minus the OV marker, else the unique same (Sxx/Eyy)), takes
 #   the OV's lowest HLS variant with audio (same AAC in all variants), checks
 #   its duration (+-2 s), and muxes only its audio as the first, default
-#   track, language --ov-lang (default eng, ARD only says "ov"), title
+#   track, language --ov-lang (default eng, ARD only says "ov"; a given
+#   --ov-lang is stored in the state file as "settings": {"ov_lang"} and used
+#   when a later command has none; not stored with --dry-run), title
 #   "English (Originalversion)"; --no-ov disables it; failures only warn. Must find all 1155 episodes of In aller Freundschaft.
 #   ARD collections /sammlung/<slug>/<id>: pages/ard/editorial/<id>?embedded=
 #   true, its widgets paged like above (the API gives 100 per page); show
