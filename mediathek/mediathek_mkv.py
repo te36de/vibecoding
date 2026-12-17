@@ -2,6 +2,10 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 36
+#   - ARD: videos with "Pen&Paper" / "Pen & Paper" in the title (Tatort's
+#     role-play videos) are extras, listed only with --extras.
+#
 # Version 35
 #   - ARD collections (/sammlung/<slug>/<id>, e.g. "Alle Tatort-Folgen") are
 #     listed via the page-gateway API (editorial page, 100 per page), so the
@@ -365,7 +369,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 35
+VERSION = 36
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1262,6 +1266,8 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
                 # ARD types real episodes in collections as bonus content too
                 # ("Dinge, die noch zu tun sind"): only titles count there
                 kind = "EXTRA_TRAILER" if TRAILER_TITLE_RE.search(title) else "EPISODE"
+            if EXTRA_TITLE_RE.search(title) and kind == "EPISODE":
+                kind = "EXTRA_BONUS_CONTENT"
             if kind == "EXTRA_TRAILER" or (kind.startswith("EXTRA") and title.startswith("Trailer")):
                 if not trailers:
                     skipped["trailer"] += 1
@@ -1355,6 +1361,8 @@ def ard_html_play_urls(index_url, trailers=False, extras=False, variants=False):
                 slug = ard_slug(e["title"])
                 if ARD_VARIANT_TITLE_RE.search(e["title"]):
                     slug += "-audiodeskription"     # counts as a version below
+                if EXTRA_TITLE_RE.search(e["title"]) and not extras:
+                    continue
             found[k] = (u, slug, nums if None not in nums else None)
 
     episodes, specials, skipped = [], [], {"variant": 0, "trailer": 0}
@@ -1389,6 +1397,8 @@ ARTE_PLAYLIST = "https://api.arte.tv/api/player/v2/playlist/{lang}/{rc}"
 ARTE_CONFIG = "https://api.arte.tv/api/player/v2/config/{lang}/{pid}"
 # "Beforeigners - Mörderische Zeiten - Staffel 2 (1/6)", "Mix Tape (3/8)"
 TRAILER_TITLE_RE = separate_part_re(r'Trailer|Teaser|Bande-annonce')
+# titles that mark extras (skipped unless --extras): Tatort's role-play videos
+EXTRA_TITLE_RE = re.compile(r'\bPen\s*&\s*Paper\b', re.I)
 ARTE_TITLE_RE = re.compile(r'^(.*?)(?:\s+-\s+Staffel\s+(\d+))?\s*\((\d+)/(\d+)\)\s*$')
 
 
@@ -3371,7 +3381,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 35)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 36)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3571,7 +3581,9 @@ if __name__ == "__main__":
 #   true, its widgets paged like above (the API gives 100 per page); show
 #   slug from each teaser's show.title; ignore coreAssetType there (real
 #   episodes are typed as bonus content), skip only versions and trailers by
-#   title; no SxxEyy: keep ARD's order.
+#   title; no SxxEyy: keep ARD's order. Titles with "Pen&Paper"/"Pen &
+#   Paper" (any case/spacing) count as extras (--extras), in series and
+#   collections; "(Fassung ab 16)" is no version.
 #   If the API fails, fall back to the older method (also skipping entries
 #   whose yt-dlp title is a version):
 #   combine "yt-dlp --flat-playlist -J URL" with the
