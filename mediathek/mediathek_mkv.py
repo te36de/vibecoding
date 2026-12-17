@@ -2,6 +2,13 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 50
+#   - Subtitle cues that start after the end of the video (credits the
+#     Mediathek version does not contain) are dropped, not only those more
+#     than 60 s after it; fix-subs accepts a result up to 2 minutes longer
+#     than the video (the last cue may end a little later). Fixes "result
+#     still 5257s long" for a film of 5196 s.
+#
 # Version 49
 #   - Subtitles with stray cues before the programme start (e.g. two cues at
 #     8:31, the rest from 10:00:00): the hours to subtract are now those
@@ -472,7 +479,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 49
+VERSION = 50
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -691,7 +698,7 @@ def shift_events(events, duration):
     if not off:
         return events
     out = [(max(b - off, 0), max(e - off, 0)) + tuple(rest) for b, e, *rest in events
-           if -1 <= b - off <= duration + 60]
+           if -1 <= b - off <= duration]
     print(f"note: subtitle times moved back {off // 3600} h (broadcast time code)"
           + (f", {len(events) - len(out)} cue(s) outside the video dropped"
              if len(out) < len(events) else ""), file=sys.stderr)
@@ -3554,18 +3561,18 @@ def fix_subs(a):
         """subtitle packets moved back by whole hours (setts), packets still
         outside the video dropped (noise=drop), everything copied"""
         tmp = p.with_name(".fixsubs." + p.name)
-        keep = vdur + 60
+        keep = vdur          # cues starting after the video can never show
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                "-i", str(p), "-map", "0", "-c", "copy"]
         for i, (off, starts) in need.items():
-            cmd += [f"-bsf:{i}", f"setts=ts=PTS-{off}/TB,noise=drop=lt(pts\\,-1/tb)+gt(pts*tb\\,{keep:.0f})"]
+            cmd += [f"-bsf:{i}", f"setts=ts=PTS-{off}/TB,noise=drop=lt(pts\\,-1/tb)+gt(pts*tb\\,{keep:.3f})"]
         for st in streams:                  # keep default/forced/... as they are
             flags = [k for k, v in (st.get("disposition") or {}).items() if v == 1]
             cmd += [f"-disposition:{st['index']}", "+".join(flags) or "0"]
         try:
             subprocess.run(cmd + [str(tmp)], check=True)
             d = media_duration(tmp)
-            if not d or d > vdur + 60:
+            if not d or d > vdur + 120:     # the last cue may end a little after the video
                 raise RuntimeError(f"result still {d}s long, original left alone")
             stt = p.stat()                  # keep owner and permissions
             shutil.copymode(p, tmp)
@@ -4034,7 +4041,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 49)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 50)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4073,8 +4080,9 @@ if __name__ == "__main__":
 #                               value (from the cues' floor hours, or 0)
 #                               under which most cues lie in -1 s .. video
 #                               end + 60 s; if better than 0 subtract it and
-#                               drop cues still outside (stray cues before
-#                               the programme start, e.g. at 8:31) (note).
+#                               drop cues still outside -1 s .. video end
+#                               (strays before the programme start, credits
+#                               after the video's end) (note).
 #     fix-subs [--dry-run]: MKV names from stdin (raw bytes, os.fsdecode,
 #                               any encoding); print OK / NEEDFIX (dry run)
 #                               / FIXED <name> (name bytes as given), errors
@@ -4085,11 +4093,11 @@ if __name__ == "__main__":
 #                               track as above from all its packet times;
 #                               ffmpeg -map 0 -c copy -bsf:<i> "setts=ts=
 #                               PTS-<off>/TB,noise=drop=lt(pts\,-1/tb)+
-#                               gt(pts*tb\,<end>)" (no text round trip:
+#                               gt(pts*tb\,<video end>)" (no text round trip:
 #                               ffmpeg's ASS writer clips times at
 #                               9:59:59.99), dispositions per stream kept,
 #                               into .fixsubs.<name>; check the new
-#                               duration, keep mode/owner, os.replace over
+#                               duration (<= video + 120 s), keep mode/owner, os.replace over
 #                               the original (atomic).
 #     purge NAME [--dry-run] [--yes]: NAME without .mkv; delete every file
 #                               NAME + "." or "-" ... whose longest MKV-name
