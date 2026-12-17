@@ -2,6 +2,18 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 34
+#   - Videos are only skipped as versions or trailers when the word is a
+#     separate part of the title: in brackets, or split off by - | : · at
+#     its start or end ("Folge 3 (Audiodeskription)", "X - Trailer",
+#     "Trailer: X"). Now also for Audiodeskription, (mit) Gebärdensprache,
+#     Originalversion, OmU (ARD) and for ARTE trailers (was: "trailer"
+#     anywhere in title or link). "Trailer Park Boys", "Original und
+#     Fälschung" are kept. ARD season widgets "Staffel N mit
+#     Audiodeskription" still mark all their videos as versions.
+#   - URL slugs (ZDF, older ARD page method): trailer only as "trailer-..."
+#     (not "trailerpark-..."), versions only at the end of the slug.
+#
 # Version 33
 #   - ARD "Hörfassung" versions are recognised like "klare Sprache": only as
 #     a separate part of the title (brackets, or split off by - | : at its
@@ -343,7 +355,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 33
+VERSION = 34
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1008,7 +1020,7 @@ def zdf_play_urls(index_url, trailers=False, extras=False):
         for page in pages:
             for path in dict.fromkeys(DIRECT_RE.findall(page)):
                 section, parent, slug = path.split("/")
-                if not trailers and slug.startswith("trailer"):
+                if not trailers and re.match(r"trailer(?:-|$)", slug):
                     continue
                 u = f"{ZDF}/play/{path}"
                 if u not in urls:
@@ -1027,7 +1039,7 @@ def zdf_play_urls(index_url, trailers=False, extras=False):
             numbered = sorted((n, u) for n, u in zip(nums, urls) if n)
             if numbered:            # a series with episode numbers
                 rest = [u for n, u in zip(nums, urls) if not n]
-                keep = [u for u in rest if extras or (trailers and "/trailer" in u)]
+                keep = [u for u in rest if extras or (trailers and re.search(r"/trailer(?:-|/|$)", u))]
                 for u in rest:
                     if u not in keep:
                         print(f"skipped (no episode number, use --extras): {u}", file=sys.stderr)
@@ -1043,9 +1055,18 @@ ARD = "https://www.ardmediathek.de"
 ARD_SEASON_RE = re.compile(r'/serie/([a-z0-9-]+)/staffel-(\d+)/([A-Za-z0-9_=-]+)/(\d+)')
 ARD_VIDEO_RE = re.compile(r'/video/([a-z0-9-]+)/([a-z0-9-]+)/([a-z0-9-]+)/([A-Za-z0-9_=-]+)(?![A-Za-z0-9_=/-])')
 ARD_EP_RE = re.compile(r'-s(\d+)-e(\d+)(?:-([a-z-]+))?$')
-ARD_VARIANT_RE = re.compile(r'(?:^|-)(audiodeskription|mit-gebaerdensprache|gebaerdensprache|'
-                            r'originalversion|omu)(?:-|$)|'
-                            r'-(?:(?:klarer?|leichter?|einfacher?)-sprache|hoerfassung)(?:-s\d+-e\d+)?$')
+def separate_part_re(words):
+    """regex for words only as a separate part of a title: in brackets, or
+    split off by - | : · – — at its start or end. "Folge 3 (Audiodeskription)",
+    "X - Trailer", "Trailer: X" match; "Klare Sprache beim Mord" does not."""
+    return re.compile(r'[(\[]\s*(?:' + words + r')\s*[)\]]|'
+                      r'(?:^|\s[-–—]|[|:·•])\s*(?:' + words + r')\s*$|'
+                      r'^\s*(?:' + words + r')\s*(?:[|:·•]|\s[-–—]\s)', re.I)
+
+
+# variant slugs (older ARD page method): only at the end of the slug
+ARD_VARIANT_RE = re.compile(r'-(?:audiodeskription|mit-gebaerdensprache|gebaerdensprache|originalversion|'
+                            r'omu|(?:klarer?|leichter?|einfacher?)-sprache|hoerfassung)(?:-s\d+-e\d+)?$')
 
 
 def video_key(url):
@@ -1081,14 +1102,14 @@ def ard_ytdlp_entries(index_url):
 ARD_API = "https://api.ardmediathek.de/page-gateway"
 ARD_GROUPING_RE = re.compile(r'/(?:serie|sendung)/([a-z0-9-]+)/(?:staffel-\d+/)?(Y3Jp[A-Za-z0-9_=-]+)')
 ARD_SXEY_RE = re.compile(r'\(S(\d+)/E(\d+)\)')
-# "klare Sprache", "Hörfassung" & co. only as a separate part of the title: in brackets, or
-# split off by - | : · – at its start or end ("Klare Sprache beim Mord" is an
-# episode title)
-ARD_PLAIN = r'(?:(?:klarer?|leichter?|einfacher?)[\s_-]+Sprache|mit\s+\w+\s+Untertiteln?|Hörfassung)'
-ARD_VARIANT_TITLE_RE = re.compile(r'Audiodeskription|Gebärdensprache|Originalversion|\bOmU\b|'
-                                  r'\(\s*' + ARD_PLAIN + r'\s*\)|'
-                                  r'(?:^|\s[-|:·•–—]|[|:·•])\s*' + ARD_PLAIN + r'\s*$|'
-                                  r'^\s*' + ARD_PLAIN + r'\s*(?:[|:·•]|\s[-–—]\s)', re.I)
+# AD, sign language, OV, Hörfassung, klare Sprache ... only as a separate part
+# of the title ("Klare Sprache beim Mord" would be an episode title)
+ARD_VARIANT_TITLE_RE = separate_part_re(
+    r'(?:mit\s+)?Audiodeskription|(?:mit\s+)?Gebärdensprache|Originalversion|OmU|Hörfassung|'
+    r'(?:in\s+)?(?:klarer?|leichter?|einfacher?)[\s_-]+Sprache|mit\s+\w+\s+Untertiteln?')
+# ARD season widgets ("Staffel 10 mit Audiodeskription") are no episode titles
+ARD_VARIANT_WIDGET_RE = re.compile(r'Audiodeskription|Gebärdensprache|Originalversion|\bOmU\b|Hörfassung|'
+                                   r'\b(?:klarer?|leichter?|einfacher?)\s+Sprache\b', re.I)
 
 
 def ard_slug(s):
@@ -1198,7 +1219,7 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
     skipped = {"variant": 0, "trailer": 0, "extra": 0, "duplicate": 0, "ov": 0}
     n_seasons, dup = 0, set()
     for w, ts in zip(widgets, lists):
-        wvariant = bool(ARD_VARIANT_TITLE_RE.search(w.get("title") or ""))
+        wvariant = bool(ARD_VARIANT_WIDGET_RE.search(w.get("title") or ""))
         if w.get("compilationType") == "itemsOfSeason" and not wvariant:
             n_seasons += 1
         for t in ts:
@@ -1305,7 +1326,7 @@ def ard_html_play_urls(index_url, trailers=False, extras=False, variants=False):
         if ARD_VARIANT_RE.search(slug) and not variants:
             skipped["variant"] += 1
             continue
-        if slug.startswith("trailer") and not trailers:
+        if re.match(r"trailer(?:-|$)", slug) and not trailers:
             skipped["trailer"] += 1
             continue
         em = ARD_EP_RE.search(slug)
@@ -1331,6 +1352,7 @@ ARTE_PID_RE = re.compile(r'/videos/(\d{6}-\d{3}-[A-Z])')
 ARTE_PLAYLIST = "https://api.arte.tv/api/player/v2/playlist/{lang}/{rc}"
 ARTE_CONFIG = "https://api.arte.tv/api/player/v2/config/{lang}/{pid}"
 # "Beforeigners - Mörderische Zeiten - Staffel 2 (1/6)", "Mix Tape (3/8)"
+TRAILER_TITLE_RE = separate_part_re(r'Trailer|Teaser|Bande-annonce')
 ARTE_TITLE_RE = re.compile(r'^(.*?)(?:\s+-\s+Staffel\s+(\d+))?\s*\((\d+)/(\d+)\)\s*$')
 
 
@@ -1390,7 +1412,7 @@ def arte_play_urls(index_url, trailers=False):
             if pid in seen:
                 continue
             seen.add(pid)
-            if not trailers and re.search(r"trailer", t + link, re.I):
+            if not trailers and TRAILER_TITLE_RE.search(t):
                 n_trailers += 1
                 continue
             urls.append(link)
@@ -3313,7 +3335,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 33)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 34)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3490,11 +3512,15 @@ if __name__ == "__main__":
 #   remaining pages via the widget's links.self.href with pageNumber and
 #   pageSize=200. Build /video/<show>/<slug of longTitle>/<partner>/<id>,
 #   numbers from "(Sxx/Eyy)"; EXTRA_TRAILER only with --trailers, other
-#   EXTRA_* only with --extras, AD/DGS/OmU titles, "klare|leichte|einfache
-#   Sprache" / "mit ... Untertiteln" / "Hörfassung" as a separate part of the title (in
-#   brackets or split off by - | : at start or end, any case/spacing; in
-#   slugs only at the end; "Klare Sprache beim Mord" is an episode) or AD
-#   season widgets only
+#   EXTRA_* only with --extras; versions only with --variants: AD season
+#   widgets ("Staffel N mit Audiodeskription"), or titles with (mit)
+#   Audiodeskription, (mit) Gebärdensprache, Originalversion, OmU,
+#   Hörfassung, (in) klare(r)/leichte(r)/einfache(r) Sprache, mit ...
+#   Untertiteln as a separate part of the title only: in brackets, or split
+#   off by - | : · at its start or end, any case/spacing ("Klare Sprache
+#   beim Mord" is an episode); in slugs only at the end. The same rule for
+#   trailers by title (ARTE: Trailer/Teaser/Bande-annonce); slugs only
+#   "trailer-..." 
 #   with --variants; list an episode with identical (Sxx/Eyy) and title only
 #   once. Original versions (widget "Staffel N Originalversion" or title
 #   "... - (Originalversion)", coreAssetType EXTRA_BONUS_CONTENT) are not
