@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 47
+#   - fix-subs replaces the file by an atomic rename of the fixed copy
+#     (owner and permissions kept) instead of copying it into the original:
+#     no half-written file on a crash; other hard links keep the old file.
+#
 # Version 46
 #   - Subtitles with a broadcast time code (ARD EBU-TT: first cue at
 #     10:00:00) made MKVs look 11 hours long; players could not seek (jumped
@@ -433,8 +438,7 @@ Usage:
                                                   F<nr>.<title>.<SssEee> from epdata.xml
   mediathek_mkv.py fix-subs FILE.mkv... [--dry-run]
                                                   subtitles that start hours after the
-                                                  video (broadcast time code) moved back,
-                                                  in place (hard links stay valid)
+                                                  video (broadcast time code) moved back
   mediathek_mkv.py purge NAME [--dry-run] [--yes] delete all files of download NAME (incl.
                                                   .id/.dup variants, .nfo, images), forget
                                                   it in .mediathek_mkv.json (log kept)
@@ -453,7 +457,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 46
+VERSION = 47
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -3481,7 +3485,7 @@ def repair_state(st, dry_run=False):
 def fix_subs(a):
     """MKVs whose subtitle tracks start after the end of the video (broadcast
     time code 10:00:00, from versions up to 45): move the subtitles back by
-    whole hours. Rewritten in place (same inode: hard links stay valid)."""
+    whole hours. The fixed copy replaces the file by an atomic rename."""
     import shutil
     rc = 0
     for f in a.files:
@@ -3529,7 +3533,13 @@ def fix_subs(a):
             new_dur = media_duration(tmp)
             if not new_dur or new_dur > vdur + 60:
                 raise RuntimeError(f"still {new_dur}s long")
-            shutil.copyfile(tmp, p)          # same inode: hard links keep pointing here
+            stt = p.stat()                   # keep owner and permissions
+            shutil.copymode(p, tmp)
+            try:
+                os.chown(tmp, stt.st_uid, stt.st_gid)
+            except OSError:
+                pass
+            os.replace(tmp, p)               # atomic: the original is never half written
             print(f"fixed:  {f}  ({new_dur:.0f}s)")
         except Exception as e:
             print(f"error: {f}: {e}", file=sys.stderr)
@@ -3838,7 +3848,7 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="only print what would be renamed")
     epdata_opts(p)
     p = sub.add_parser("fix-subs", help="move subtitles that start hours after the video "
-                                        "(ARD broadcast time code) back, in place")
+                                        "(ARD broadcast time code) back")
     p.add_argument("files", nargs="+", metavar="FILE.mkv")
     p.add_argument("--dry-run", action="store_true", help="only report")
     p = sub.add_parser("purge", help="delete all files of a download NAME (.id/.dup variants, "
@@ -3974,7 +3984,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 46)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 47)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4019,8 +4029,8 @@ if __name__ == "__main__":
 #                               1800 s): ffmpeg -map 0 -c copy with
 #                               -bsf:<index> setts=ts=PTS-<whole hours>/TB
 #                               into .fixsubs.<name>, check the new duration,
-#                               then copy the content over the original
-#                               (same inode, hard links stay); ok/fix lines.
+#                               keep mode/owner, os.replace over the original
+#                               (atomic); ok/fix lines.
 #     purge NAME [--dry-run] [--yes]: NAME without .mkv; delete every file
 #                               NAME + "." or "-" ... whose longest MKV-name
 #                               prefix is NAME or NAME.id* (or none), remove
