@@ -2,6 +2,16 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 35
+#   - ARD collections (/sammlung/<slug>/<id>, e.g. "Alle Tatort-Folgen") are
+#     listed via the page-gateway API (editorial page, 100 per page), so the
+#     version rules apply there too: the "(klare Sprache)" copies were
+#     downloaded before because the yt-dlp fallback had no titles. In
+#     collections ARD's item types are ignored (it types real episodes like
+#     "Dinge, die noch zu tun sind" as bonus content): only versions and
+#     trailers by title are skipped, everything else is listed.
+#   - The yt-dlp fallback checks the entry titles for versions, too.
+#
 # Version 34
 #   - Videos are only skipped as versions or trailers when the word is a
 #     separate part of the title: in brackets, or split off by - | : · at
@@ -355,7 +365,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 34
+VERSION = 35
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1164,6 +1174,17 @@ def ard_grouping(gid):
     return _ard_groupings[gid]
 
 
+ARD_COLLECTION_RE = re.compile(r'/sammlung/([a-z0-9-]+)/([A-Za-z0-9_-]+)')
+
+
+def ard_collection(cid):
+    """(editorial page JSON, [(widget, all its teasers)]) of an ARD collection
+    (/sammlung/<slug>/<id>); its widgets are paged (100 per page)"""
+    j = json.loads(http_get(f"{ARD_API}/pages/ard/editorial/{cid}?embedded=true"))
+    widgets = [w for w in j.get("widgets") or [] if w.get("teasers") is not None]
+    return j, [(w, ard_widget_teasers(w)) for w in widgets]
+
+
 def ard_is_ov(widget_title, title):
     """ARD original version ("Staffel 1 Originalversion", "... - (Originalversion)")"""
     return bool(re.search(r"\bOriginalversion\b", widget_title or "", re.I) or ARD_OV_RE.search(title or ""))
@@ -1204,15 +1225,20 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
     not in any season). Short show URLs (ardmediathek.de/inallerfreundschaft)
     are resolved via the first series link on the page ("Zu den Staffeln").
     None if the URL can't be resolved."""
-    from concurrent.futures import ThreadPoolExecutor
-    m = ARD_GROUPING_RE.search(index_url)
-    if not m:
-        m = ARD_GROUPING_RE.search(http_get(index_url))
+    cm = ARD_COLLECTION_RE.search(index_url)
+    if cm:                  # collection ("Sammlung"), e.g. all Tatort episodes
+        show, collection = None, cm.group(1)
+        j, wl = ard_collection(cm.group(2))
+    else:
+        collection = None
+        m = ARD_GROUPING_RE.search(index_url)
         if not m:
-            return None
-        print(f"ard: series {ARD}{m.group(0)}", file=sys.stderr)
-    show, gid = m.groups()
-    j, wl = ard_grouping(gid)
+            m = ARD_GROUPING_RE.search(http_get(index_url))
+            if not m:
+                return None
+            print(f"ard: series {ARD}{m.group(0)}", file=sys.stderr)
+        show, gid = m.groups()
+        j, wl = ard_grouping(gid)
     widgets, lists = [w for w, _ in wl], [ts for _, ts in wl]
 
     episodes, specials, seen = [], [], set()
@@ -1232,6 +1258,10 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
             if ard_is_ov(w.get("title"), title) and not variants:
                 skipped["ov"] += 1          # its audio is added by download (--no-ov)
                 continue
+            if collection:
+                # ARD types real episodes in collections as bonus content too
+                # ("Dinge, die noch zu tun sind"): only titles count there
+                kind = "EXTRA_TRAILER" if TRAILER_TITLE_RE.search(title) else "EPISODE"
             if kind == "EXTRA_TRAILER" or (kind.startswith("EXTRA") and title.startswith("Trailer")):
                 if not trailers:
                     skipped["trailer"] += 1
@@ -1245,7 +1275,8 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
                 continue
             target = (t.get("links") or {}).get("target") or {}
             chan = (target.get("partner") or "ard").lower()
-            u = f"{ARD}/video/{show}/{ard_slug(title) or 'video'}/{chan}/{tid}"
+            vshow = show or ard_slug((t.get("show") or {}).get("title") or "") or collection
+            u = f"{ARD}/video/{vshow}/{ard_slug(title) or 'video'}/{chan}/{tid}"
             em = ARD_SXEY_RE.search(title)
             if em:
                 key = (int(em.group(1)), int(em.group(2)), ard_slug(title), wvariant)
@@ -1319,7 +1350,12 @@ def ard_html_play_urls(index_url, trailers=False, extras=False, variants=False):
         if k not in found:
             mm = ARD_VIDEO_RE.search(u)
             nums = (e.get("season_number"), e.get("episode_number"))
-            found[k] = (u, mm.group(2) if mm else "", nums if None not in nums else None)
+            slug = mm.group(2) if mm else ""
+            if not slug and e.get("title"):      # /video/<id> URLs: use the title
+                slug = ard_slug(e["title"])
+                if ARD_VARIANT_TITLE_RE.search(e["title"]):
+                    slug += "-audiodeskription"     # counts as a version below
+            found[k] = (u, slug, nums if None not in nums else None)
 
     episodes, specials, skipped = [], [], {"variant": 0, "trailer": 0}
     for k, (u, slug, nums) in found.items():
@@ -3335,7 +3371,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 34)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 35)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3531,7 +3567,13 @@ if __name__ == "__main__":
 #   its duration (+-2 s), and muxes only its audio as the first, default
 #   track, language --ov-lang (default eng, ARD only says "ov"), title
 #   "English (Originalversion)"; --no-ov disables it; failures only warn. Must find all 1155 episodes of In aller Freundschaft.
-#   If the API fails, fall back to the older method:
+#   ARD collections /sammlung/<slug>/<id>: pages/ard/editorial/<id>?embedded=
+#   true, its widgets paged like above (the API gives 100 per page); show
+#   slug from each teaser's show.title; ignore coreAssetType there (real
+#   episodes are typed as bonus content), skip only versions and trailers by
+#   title; no SxxEyy: keep ARD's order.
+#   If the API fails, fall back to the older method (also skipping entries
+#   whose yt-dlp title is a version):
 #   combine "yt-dlp --flat-playlist -J URL" with the
 #   /video/<show>/<slug>/<channel>/<id> links of the page and of all its
 #   season pages (/serie/<show>/staffel-N/<id>/N, same show only), since
