@@ -2,6 +2,18 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 52
+#   - Polizeiruf 110 (EPDATA_MIN_MINUTES, 42 min): in ARD lists, videos
+#     shorter than that which epdata.xml does not know are dropped silently
+#     (interviews, making-ofs, greetings ARD does not mark as extras; the
+#     summary counts them); known ones shorter than that get a warning with
+#     their URL.
+#   - "note: ... no such title in epdata.xml" includes the video URL;
+#     list-title prints each note directly before its file name.
+#   - epdata.xml near-matches only for titles differing by at most 3 letters
+#     ("Making-of: Mörderische Dorfgemeinschaft" is no longer taken for the
+#     episode "Mörderische Dorfgemeinschaft").
+#
 # Version 51
 #   - New command ignore URL|NAME: the video is never downloaded again and
 #     skipped silently (no "seemingly deleted" warning). NAME is a file name
@@ -493,7 +505,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 51
+VERSION = 52
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1431,7 +1443,7 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
     widgets, lists = [w for w, _ in wl], [ts for _, ts in wl]
 
     episodes, specials, seen = [], [], set()
-    skipped = {"variant": 0, "trailer": 0, "extra": 0, "duplicate": 0, "ov": 0}
+    skipped = {"variant": 0, "trailer": 0, "extra": 0, "duplicate": 0, "ov": 0, "short": 0}
     n_seasons, dup = 0, set()
     for w, ts in zip(widgets, lists):
         wvariant = bool(ARD_VARIANT_WIDGET_RE.search(w.get("title") or ""))
@@ -1468,6 +1480,17 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
             chan = (target.get("partner") or "ard").lower()
             vshow = show or ard_slug((t.get("show") or {}).get("title") or "") or collection
             u = f"{ARD}/video/{vshow}/{ard_slug(title) or 'video'}/{chan}/{tid}"
+            eps = epdata_series([(t.get("show") or {}).get("title"), j.get("title"), current_dir_name()])
+            minimum = EPDATA_MIN_MINUTES.get(ep_key(eps["tag"])) if eps else None
+            if minimum and t.get("duration"):
+                mins = t["duration"] / 60
+                found, _ = epdata_match(eps, title)
+                if mins < minimum and not found:
+                    skipped["short"] += 1   # interview, making-of ...: silently
+                    continue
+                if mins < minimum:
+                    print(f"warning: {title!r} ({u}) is {found['F']} of epdata.xml but only "
+                          f"{mins:.0f} min long", file=sys.stderr)
             em = ARD_SXEY_RE.search(title)
             if em:
                 key = (int(em.group(1)), int(em.group(2)), ard_slug(title), wvariant)
@@ -1492,7 +1515,9 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
           f"{skipped['extra']} extras (--extras)"
           + (f", {skipped['duplicate']} duplicates" if skipped["duplicate"] else "")
           + (f"; {skipped['ov']} original versions (their audio is added by download, --no-ov)"
-             if skipped["ov"] else ""), file=sys.stderr)
+             if skipped["ov"] else "")
+          + (f"; {skipped['short']} short videos not in epdata.xml" if skipped["short"] else ""),
+          file=sys.stderr)
     return [u for _, u in episodes] + specials
 
 
@@ -2039,11 +2064,11 @@ class State:
 
 
 # ---------------------------------------------------------------- output names
-def output_stem(info, url, ep=None, a=None):
+def output_stem(info, url, ep=None, a=None, notes=None):
     """(file name without .mkv, [older names]) for a yt-dlp info dict; series
     in epdata.xml: F<number>.<title>.<SssEee> (older: the Mediathek name)"""
     stem, legacy = mediathek_stem(info, url, ep)
-    epd = epdata_for(info, url, a) if not getattr(a, "no_epdata", False) else None
+    epd = epdata_for(info, url, a, notes) if not getattr(a, "no_epdata", False) else None
     if epd:
         return epdata_stem(epd[1]), [stem] + legacy
     return stem, legacy
@@ -2085,7 +2110,8 @@ def list_titles(urls, a=None):
             err = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}"
             return None, f"{url}: {err}"
         info = json.loads(r.stdout.strip().splitlines()[-1])
-        stem, legacy = output_stem(info, url, a=a)
+        notes = []
+        stem, legacy = output_stem(info, url, a=a, notes=notes)
         name = stem + ".mkv"
         if Path(name).exists():
             note = "exists"
@@ -2093,18 +2119,23 @@ def list_titles(urls, a=None):
             note = "exists under older name, would be renamed"
         else:
             note = None
-        return name, note
+        return name, (notes, note)
 
     failed = 0
     with ThreadPoolExecutor(max_workers=4) as ex:      # yt-dlp extraction is the slow part
         for url, (name, note) in zip(urls, ex.map(one, urls)):
+            if isinstance(note, tuple):         # notes of this video come before its name
+                for msg in note[0]:
+                    sys.stdout.flush()
+                    print(msg, file=sys.stderr, flush=True)
+                note = note[1]
             if name is None:
                 failed += 1
                 print(f"FAILED: {note}", file=sys.stderr)
                 continue
             print(f"{name}\t{url}" if getattr(a, "url", False) else name, flush=True)
             if note:
-                print(f"   ({note})", file=sys.stderr)
+                print(f"   ({note})", file=sys.stderr, flush=True)
     return 1 if failed else 0
 
 
@@ -2115,6 +2146,10 @@ def list_titles(urls, a=None):
 EPDATA_FILE = "/usr/local/claude/etc/epdata.xml"
 # series TheTVDB numbers 1, 2, 3 ... (n-th year with episodes) instead of by year
 EPDATA_ORDINAL_SEASONS = {"polizeiruf110"}
+# series whose episodes are at least this many minutes long: in ARD lists,
+# shorter videos not found in epdata.xml are dropped silently (interviews,
+# making-ofs ARD does not mark as extras), found ones get a warning
+EPDATA_MIN_MINUTES = {"polizeiruf110": 42}
 EPDATA_MONTHS = {"jan": 1, "feb": 2, "mär": 3, "mar": 3, "apr": 4, "mai": 5, "jun": 6,
                  "jul": 7, "aug": 8, "sep": 9, "okt": 10, "nov": 11, "dez": 12}
 EPDATA_NUMWORDS = {"1": "ein", "2": "zwei", "3": "drei", "4": "vier", "5": "fuenf", "6": "sechs",
@@ -2265,7 +2300,10 @@ def epdata_match(series, title, plot="", day=None):
         idx.setdefault(ep_key(ep_base(e.get("title"))), []).append(e)
     hits, how = idx.get(ep_key(t), []), "title"
     if not hits:
-        close = difflib.get_close_matches(ep_key(t), list(idx), n=2, cutoff=0.85)
+        # spelling variants only, not titles that merely contain an episode
+        # title ("Making-of: Mörderische Dorfgemeinschaft")
+        close = [c for c in difflib.get_close_matches(ep_key(t), list(idx), n=2, cutoff=0.85)
+                 if abs(len(c) - len(ep_key(t))) <= 3]
         if len(close) == 1:
             hits, how = idx[close[0]], "similar title"
     plot = plot or ""
@@ -2303,7 +2341,7 @@ def epdata_stem(e):
     return ".".join(x for x in (e["F"], ep_clean(e["fulltitle"]), e.get("SE")) if x)
 
 
-def epdata_for(info, url, a=None):
+def epdata_for(info, url, a=None, notes=None):
     """(series, episode) from epdata.xml for a yt-dlp info dict, or None.
     The series is the Mediathek's series name or the current directory's."""
     path = getattr(a, "epdata", None)
@@ -2316,7 +2354,11 @@ def epdata_for(info, url, a=None):
         day = datetime.datetime.fromtimestamp(info["timestamp"]).strftime("%Y-%m-%d")
     e, how = epdata_match(s, info.get("title") or "", info.get("description") or "", day)
     if not e:
-        print(f"note: {s['name']}: {info.get('title')!r}: {how}; Mediathek name used", file=sys.stderr)
+        msg = f"note: {s['name']}: {info.get('title')!r} ({url}): {how}; Mediathek name used"
+        if notes is not None:
+            notes.append(msg)
+        else:
+            print(msg, file=sys.stderr)
         return None
     return s, e
 
@@ -4082,6 +4124,8 @@ def main():
     a = ap.parse_args()
     if hasattr(a, "index_url") and not a.index_url:
         a.index_url = from_file_url()
+    if getattr(a, "epdata", None):          # also for the ARD list rules
+        globals()["EPDATA_FILE"] = a.epdata
     a.output = getattr(a, "output", None)
     a.info_json = getattr(a, "info_json", None)
     a.state = State() if a.cmd in ("list-download", "list-download-metadata", "list-download-all",
@@ -4166,7 +4210,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 51)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 52)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4574,11 +4618,19 @@ if __name__ == "__main__":
 #   - matching: drop "Series: " prefix, "(1)", "(1/2)", "Teil 1" (part),
 #     "(2023)" (year); compare letters/digits only with & = und and 1-12 as
 #     words (4 Finger = Vier Finger); epdata "X - Teil 1" counts as X; else
-#     a unique close match (difflib 0.85); several hits: narrow by part,
+#     a unique close match (difflib 0.85, keys differing in length by at
+#     most 3: "Making-of: X" is not X); several hits: narrow by part,
 #     year, "Film ... 2006" in the plot (or a year later), air date = the
 #     Mediathek date, team surnames in the plot. Versions (klarer Sprache,
 #     leichte Sprache, Hörfassung, Audiodeskription, mit ... Untertiteln,
 #     Originalversion, OmU) and non-matches keep the Mediathek name (note).
+#   - EPDATA_MIN_MINUTES (Polizeiruf 110: 42): when listing ARD (teaser
+#     duration), videos of such a series (show title, page title or directory
+#     name) shorter than that: not in epdata.xml -> drop silently (count in
+#     the summary "N short videos not in epdata.xml"); in epdata.xml ->
+#     warning with title, F number, URL and minutes.
+#   - notes "no such title in epdata.xml" contain the URL; list-title
+#     collects them per video and prints them right before its name.
 #   - .nfo: episodedetails with title (epdata), showtitle, season, episode,
 #     aired (epdata), originaltitle (Mediathek title), premiered (Mediathek
 #     date), director, credits (authors), uniqueid type epdata, plus all
