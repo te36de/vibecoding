@@ -2,6 +2,12 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 45
+#   - .nfo files get <mediathekurl> with the video's Mediathek URL (Kodi
+#     ignores unknown tags). Existing .nfo files of known videos get it added
+#     in place by the metadata commands (list-download-metadata ...), without
+#     yt-dlp; not if several URLs share that .nfo.
+#
 # Version 44
 #   - New command purge NAME [--dry-run] [--yes]: deletes all files of the
 #     download NAME (NAME.mkv, NAME.id<id>[.dup].mkv, their .nfo, -thumb,
@@ -433,7 +439,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 44
+VERSION = 45
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2317,6 +2323,27 @@ def sub_el(parent, tag, text, **attrs):
         return e
 
 
+def nfo_add_url(nfo, url):
+    """add <mediathekurl> to an existing .nfo that has none (in place, the
+    rest of the file untouched); several root blocks: skipped"""
+    try:
+        text = Path(nfo).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if "<mediathekurl>" in text:
+        return False
+    m = list(re.finditer(r"</(movie|episodedetails|tvshow)>", text))
+    if len(m) != 1:
+        return False
+    from xml.sax.saxutils import escape
+    head = text[:m[0].start()]
+    indent = "  " if head.endswith("\n") or head.rstrip(" ").endswith("\n") else ""
+    new = head.rstrip(" ") + f"{indent}<mediathekurl>{escape(url)}</mediathekurl>\n" + text[m[0].start():]
+    Path(nfo).write_text(new, encoding="utf-8")
+    print(f"added: <mediathekurl> to {nfo}", file=sys.stderr)
+    return True
+
+
 def write_metadata(url, a, dest_dir=Path(".")):
     """write Kodi .nfo + images for one video next to where download puts the MKV:
     episodes: <name>.nfo (episodedetails) + <name>-thumb.jpg, and in the folder
@@ -2341,6 +2368,8 @@ def write_metadata(url, a, dest_dir=Path(".")):
               "is_episode": is_episode, "url": info.get("webpage_url") or url,
               "nfo": nfo.name, "file": stem + ".mkv", "written": False}
     if nfo.exists() and not a.force:
+        if not a.dry_run:
+            nfo_add_url(nfo, url)
         print(f"skip: {nfo} already exists (--force overwrites)", file=sys.stderr)
         return result
     day = None
@@ -2370,6 +2399,7 @@ def write_metadata(url, a, dest_dir=Path(".")):
     sub_el(root, "aired" if is_episode else "premiered", day)
     sub_el(root, "studio", studio)
     sub_el(root, "uniqueid", info.get("id"), type=(studio or "mediathek").lower(), default="true")
+    sub_el(root, "mediathekurl", url)
     if epd:
         sub_el(root, "premiered", day)
         epdata_nfo(root, epd[0], epd[1])
@@ -2541,6 +2571,9 @@ def metadata_many(urls, a, series_url=None):
     series_done = False
     st = getattr(a, "state", None)
     shared = shared_files(st) if st else set()
+    import collections
+    shared_nfos = {f for f, c in collections.Counter(
+        e.get("nfo") for e in (st.data["episodes"].values() if st else []) if e.get("nfo")).items() if c > 1}
     quiet_skip_start(a)
     for n, url in enumerate(urls, 1):
         header(a, f"=== [{n}] {url}")
@@ -2552,6 +2585,8 @@ def metadata_many(urls, a, series_url=None):
             e = None
         if e and e.get("nfo"):                  # known from .mediathek_mkv.json: no yt-dlp
             if Path(e["nfo"]).exists() and (not e.get("is_episode") or Path("tvshow.nfo").exists()):
+                if not a.dry_run and e["nfo"] not in shared_nfos:
+                    nfo_add_url(Path(e["nfo"]), url)
                 print(f"skip: {e['nfo']} already exists", file=sys.stderr)
                 continue
             if not Path(e["nfo"]).exists() and e.get("metadata"):
@@ -3807,7 +3842,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 44)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 45)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3847,6 +3882,12 @@ if __name__ == "__main__":
 #                               state entries with base NAME or file/nfo
 #                               NAME(.id*).mkv/.nfo, log "purged" (log kept);
 #                               list first, ask y/N unless --yes.
+#     <mediathekurl>URL</mediathekurl> in every .nfo written (the URL as
+#                               listed/given); metadata commands add it to
+#                               existing .nfo of known URLs in place (before
+#                               the closing root tag, nothing else changed;
+#                               not for .nfo shared by several URLs or with
+#                               several root blocks).
 #     download-all [URL]        download (URL or URLs from stdin, same
 #                               options, no -o), then download-metadata for
 #                               all these URLs (existing .nfo are skipped).
