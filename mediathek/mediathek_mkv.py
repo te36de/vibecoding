@@ -2,6 +2,14 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 44
+#   - New command purge NAME [--dry-run] [--yes]: deletes all files of the
+#     download NAME (NAME.mkv, NAME.id<id>[.dup].mkv, their .nfo, -thumb,
+#     -fanart ...; not other downloads whose name only starts with NAME) and
+#     removes its URLs from .mediathek_mkv.json (the log is kept, "purged"
+#     added), so the next list-download(-all) downloads them fresh. Asks
+#     first unless --yes.
+#
 # Version 43
 #   - Same name, several videos: the owner of the plain-named file is also
 #     found when the file was renamed after downloading (epdata-rename); no
@@ -407,6 +415,9 @@ Usage:
   mediathek_mkv.py epdata-rename [--dry-run] [--series NAME]
                                                   rename downloads in this directory to
                                                   F<nr>.<title>.<SssEee> from epdata.xml
+  mediathek_mkv.py purge NAME [--dry-run] [--yes] delete all files of download NAME (incl.
+                                                  .id/.dup variants, .nfo, images), forget
+                                                  it in .mediathek_mkv.json (log kept)
   mediathek_mkv.py selfupdate [--yes]             compare with the version on GitHub,
                                                   offer to replace this file if newer
   mediathek_mkv.py download [URL] [opts]          download one URL; without URL read
@@ -422,7 +433,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 43
+VERSION = 44
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -3367,6 +3378,63 @@ def repair_state(st, dry_run=False):
     return n
 
 
+def purge(a):
+    """delete all files of the download NAME (also its .id<id> and .dup
+    variants: .mkv, .nfo, -thumb ...) and forget them in .mediathek_mkv.json
+    (log kept), so the next list-download(-all) gets them fresh"""
+    name = re.sub(r"\.(mkv|nfo)$", "", a.name)
+    names = [p.name for p in Path(".").iterdir() if p.is_file() and not p.name.startswith(".")]
+    stems = {n[:-4] for n in names if n.endswith(".mkv")}
+
+    def ours(stem):
+        return stem == name or stem.startswith(name + ".id")
+
+    files = []
+    for n in names:
+        if not (n.startswith(name) and n[len(name):len(name) + 1] in (".", "-")):
+            continue
+        owner = max((x for x in stems if n.startswith(x) and n[len(x):len(x) + 1] in (".", "-")),
+                    key=len, default=None)
+        if owner is None or ours(owner):
+            files.append(n)
+    st = State() if Path(STATE_FILE).exists() else None
+    keys = []
+    if st:
+        for k, e in st.data["episodes"].items():
+            f, nfo = e.get("file") or "", e.get("nfo") or ""
+            if (e.get("base") == name or ours(f[:-4]) and f.endswith(".mkv")
+                    or nfo.endswith(".nfo") and ours(nfo[:-4])):
+                keys.append(k)
+    if not files and not keys:
+        print(f"nothing found for {name}", file=sys.stderr)
+        return 1
+    for n in sorted(files):
+        print(f"{'would delete' if a.dry_run else 'delete'}: {n}")
+    for k in keys:
+        print(f"{'would forget' if a.dry_run else 'forget'}: {st.data['episodes'][k].get('url')}")
+    if a.dry_run:
+        return 0
+    if not a.yes:
+        try:
+            ans = input(f"delete {len(files)} file(s) and forget {len(keys)} URL(s)? [y/N] ")
+        except EOFError:
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes", "j", "ja"):
+            print("nothing changed", file=sys.stderr)
+            return 1
+    for n in files:
+        os.unlink(n)
+    if st:
+        for k in keys:
+            e = st.data["episodes"].pop(k)
+            st.log("purged", url=e.get("url"), file=e.get("file"))
+        st.dirty = True
+        st.save()
+    print(f"=== deleted {len(files)} file(s), forgot {len(keys)} URL(s); "
+          f"list-download(-all) gets them again", file=sys.stderr)
+    return 0
+
+
 def selfupdate(assume_yes=False):
     """compare with the version on GitHub; after approval replace this file"""
     import urllib.error
@@ -3556,7 +3624,7 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,selfupdate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,purge,selfupdate}")
 
     def epdata_opts(p):
         p.add_argument("--epdata", metavar="FILE",
@@ -3608,6 +3676,11 @@ def main():
     p.add_argument("--series", help="epdata.xml series (default: the directory name)")
     p.add_argument("--dry-run", action="store_true", help="only print what would be renamed")
     epdata_opts(p)
+    p = sub.add_parser("purge", help="delete all files of a download NAME (.id/.dup variants, "
+                                     ".nfo, images) and forget it, to download it fresh")
+    p.add_argument("name", help="file name without .mkv, e.g. F0981.Fünf_Minuten_Himmel.S2016E13")
+    p.add_argument("--dry-run", action="store_true", help="only list what would be deleted")
+    p.add_argument("--yes", action="store_true", help="do not ask")
     p = sub.add_parser("selfupdate", help="update this script from GitHub (asks first)")
     p.add_argument("--yes", action="store_true", help="update without asking")
     def meta_opts(p):
@@ -3672,6 +3745,8 @@ def main():
         return mtvdl_convert(a.files, a)
     if a.cmd == "epdata-rename":
         return epdata_rename(a)
+    if a.cmd == "purge":
+        return purge(a)
     if a.cmd == "selfupdate":
         return selfupdate(a.yes)
     if a.cmd == "list-title":
@@ -3732,7 +3807,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 43)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 44)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3766,6 +3841,12 @@ if __name__ == "__main__":
 #                               only before the first other output for that
 #                               video; drop "skip: ..." lines; the final
 #                               "=== N ok" line adds "(K skipped quietly)".
+#     purge NAME [--dry-run] [--yes]: NAME without .mkv; delete every file
+#                               NAME + "." or "-" ... whose longest MKV-name
+#                               prefix is NAME or NAME.id* (or none), remove
+#                               state entries with base NAME or file/nfo
+#                               NAME(.id*).mkv/.nfo, log "purged" (log kept);
+#                               list first, ask y/N unless --yes.
 #     download-all [URL]        download (URL or URLs from stdin, same
 #                               options, no -o), then download-metadata for
 #                               all these URLs (existing .nfo are skipped).
