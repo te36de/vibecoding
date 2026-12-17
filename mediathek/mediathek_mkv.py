@@ -2,6 +2,12 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 32
+#   - ARD "klare/leichte/einfache Sprache" and "mit ... Untertiteln" versions
+#     are only recognised as a separate part of the title: in brackets, or
+#     split off by - | : at its start or end (in URL slugs: at the end). An
+#     episode called e.g. "Klare Sprache beim Mord" is listed again.
+#
 # Version 31
 #   - epdata-rename lists the files it keeps unchanged (with the reason)
 #     after its summary line instead of between the renames.
@@ -332,7 +338,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 31
+VERSION = 32
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1033,8 +1039,8 @@ ARD_SEASON_RE = re.compile(r'/serie/([a-z0-9-]+)/staffel-(\d+)/([A-Za-z0-9_=-]+)
 ARD_VIDEO_RE = re.compile(r'/video/([a-z0-9-]+)/([a-z0-9-]+)/([a-z0-9-]+)/([A-Za-z0-9_=-]+)(?![A-Za-z0-9_=/-])')
 ARD_EP_RE = re.compile(r'-s(\d+)-e(\d+)(?:-([a-z-]+))?$')
 ARD_VARIANT_RE = re.compile(r'(?:^|-)(audiodeskription|mit-gebaerdensprache|gebaerdensprache|'
-                            r'originalversion|omu|klarer?-sprache|leichter?-sprache|einfacher?-sprache|'
-                            r'hoerfassung)(?:-|$)')
+                            r'originalversion|omu|hoerfassung)(?:-|$)|'
+                            r'-(?:klarer?|leichter?|einfacher?)-sprache(?:-s\d+-e\d+)?$')
 
 
 def video_key(url):
@@ -1070,9 +1076,14 @@ def ard_ytdlp_entries(index_url):
 ARD_API = "https://api.ardmediathek.de/page-gateway"
 ARD_GROUPING_RE = re.compile(r'/(?:serie|sendung)/([a-z0-9-]+)/(?:staffel-\d+/)?(Y3Jp[A-Za-z0-9_=-]+)')
 ARD_SXEY_RE = re.compile(r'\(S(\d+)/E(\d+)\)')
-ARD_VARIANT_TITLE_RE = re.compile(r'Audiodeskription|Gebärdensprache|Originalversion|\bOmU\b|'
-                                  r'Hörfassung|\b(?:klarer?|leichter?|einfacher?)[\s_-]+Sprache\b|'
-                                  r'\bmit\s+\w+\s+Untertitel', re.I)
+# "klare Sprache" & co. only as a separate part of the title: in brackets, or
+# split off by - | : · – at its start or end ("Klare Sprache beim Mord" is an
+# episode title)
+ARD_PLAIN = r'(?:(?:klarer?|leichter?|einfacher?)[\s_-]+Sprache|mit\s+\w+\s+Untertiteln?)'
+ARD_VARIANT_TITLE_RE = re.compile(r'Audiodeskription|Gebärdensprache|Originalversion|\bOmU\b|Hörfassung|'
+                                  r'\(\s*' + ARD_PLAIN + r'\s*\)|'
+                                  r'(?:^|\s[-|:·•–—]|[|:·•])\s*' + ARD_PLAIN + r'\s*$|'
+                                  r'^\s*' + ARD_PLAIN + r'\s*(?:[|:·•]|\s[-–—]\s)', re.I)
 
 
 def ard_slug(s):
@@ -3297,7 +3308,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 31)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 32)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3474,8 +3485,11 @@ if __name__ == "__main__":
 #   remaining pages via the widget's links.self.href with pageNumber and
 #   pageSize=200. Build /video/<show>/<slug of longTitle>/<partner>/<id>,
 #   numbers from "(Sxx/Eyy)"; EXTRA_TRAILER only with --trailers, other
-#   EXTRA_* only with --extras, AD/DGS/OmU/"klare|leichte|einfache Sprache"
-#   titles (any spacing/case; slugs: anywhere) or AD season widgets only
+#   EXTRA_* only with --extras, AD/DGS/OmU titles, "klare|leichte|einfache
+#   Sprache" / "mit ... Untertiteln" as a separate part of the title (in
+#   brackets or split off by - | : at start or end, any case/spacing; in
+#   slugs only at the end; "Klare Sprache beim Mord" is an episode) or AD
+#   season widgets only
 #   with --variants; list an episode with identical (Sxx/Eyy) and title only
 #   once. Original versions (widget "Staffel N Originalversion" or title
 #   "... - (Originalversion)", coreAssetType EXTRA_BONUS_CONTENT) are not
