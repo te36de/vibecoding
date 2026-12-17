@@ -2,6 +2,16 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 46
+#   - Subtitles with a broadcast time code (ARD EBU-TT: first cue at
+#     10:00:00) made MKVs look 11 hours long; players could not seek (jumped
+#     back to the start). TTML documentStartOfProgramme is now subtracted,
+#     and any subtitles starting after the end of the video are moved back
+#     by whole hours (download and mtvdl-convert).
+#   - New command fix-subs FILE.mkv... [--dry-run]: repairs such MKVs in
+#     place (subtitle timestamps shifted, -c copy; written into the same
+#     file so hard links stay valid); prints ok/fixed per file.
+#
 # Version 45
 #   - .nfo files get <mediathekurl> with the video's Mediathek URL (Kodi
 #     ignores unknown tags). Existing .nfo files of known videos get it added
@@ -421,6 +431,10 @@ Usage:
   mediathek_mkv.py epdata-rename [--dry-run] [--series NAME]
                                                   rename downloads in this directory to
                                                   F<nr>.<title>.<SssEee> from epdata.xml
+  mediathek_mkv.py fix-subs FILE.mkv... [--dry-run]
+                                                  subtitles that start hours after the
+                                                  video (broadcast time code) moved back,
+                                                  in place (hard links stay valid)
   mediathek_mkv.py purge NAME [--dry-run] [--yes] delete all files of download NAME (incl.
                                                   .id/.dup variants, .nfo, images), forget
                                                   it in .mediathek_mkv.json (log kept)
@@ -439,7 +453,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 45
+VERSION = 46
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -638,6 +652,21 @@ def ass_color(rgb):
     return f"&H{rgb[4:6]}{rgb[2:4]}{rgb[0:2]}&"
 
 
+def shift_events(events, duration):
+    """subtitles that start after the end of the video (broadcast time code
+    like 10:00:00 instead of 0) are moved back by whole hours; players
+    otherwise see an 11 hour file and cannot seek"""
+    if not events or not duration:
+        return events
+    first = min(ev[0] for ev in events)
+    if first < max(duration, 1800):
+        return events
+    off = int(first // 3600) * 3600
+    print(f"note: subtitles start at {first:.0f}s, after the video's end: moved back "
+          f"{off // 3600} h", file=sys.stderr)
+    return [(max(b - off, 0), max(e - off, 0)) + tuple(rest) for b, e, *rest in events]
+
+
 def ttml_time(t, fps):
     t = t.strip()
     m = re.fullmatch(r"(\d+):(\d\d):(\d\d)(?:\.(\d+))?", t)
@@ -703,6 +732,16 @@ def ttml_to_events(xml_bytes):
                    if k not in ("id", "style", "region", "begin", "end", "dur", "lang", "space")})
         return st
 
+    # broadcast time code of the programme start (EBU-TT: often 10:00:00:00):
+    # subtract it, the video starts at 0
+    start = 0.0
+    sop = next((e for e in root.iter() if local(e.tag) == "documentStartOfProgramme"), None)
+    if sop is not None and (sop.text or "").strip():
+        try:
+            start = ttml_time(sop.text, fps)
+        except ValueError:
+            pass
+
     # font size from the default style (percent of a cell)
     fontsize = 54
     body = next((e for e in root.iter() if local(e.tag) == "body"), None)
@@ -758,7 +797,8 @@ def ttml_to_events(xml_bytes):
         reg = regions.get(p.get("region") or st.get("region") or "", {})
         top = reg.get("displayAlign") == "before"
         an = {"left": 1, "start": 1, "center": 2, "right": 3, "end": 3}.get(align, 2) + (6 if top else 0)
-        events.append((b, e, an, [[(c, t, False) for c, t in ln] for ln in out_lines]))
+        events.append((max(b - start, 0), max(e - start, 0), an,
+                       [[(c, t, False) for c, t in ln] for ln in out_lines]))
 
     def descend(el, st, off):
         for ch in el:
@@ -924,6 +964,29 @@ def write_srt(events):
         txt = "\n".join("".join(f"<i>{t}</i>" if it else t for c, t, it in ln) for ln in lines)
         out.append(f"{n}\n{ts(b)} --> {ts(e)}\n{txt}\n")
     return "\n".join(out)
+
+
+def media_duration(path, stream=None):
+    """duration in seconds (ffprobe), of one stream ("v:0") if given; None"""
+    cmd = ["ffprobe", "-v", "error"]
+    if stream:
+        cmd += ["-select_streams", stream, "-show_entries", "stream=duration:stream_tags=DURATION"]
+    else:
+        cmd += ["-show_entries", "format=duration"]
+    r = subprocess.run(cmd + ["-of", "json", str(path)], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    try:
+        j = json.loads(r.stdout or "{}")
+        if stream:
+            st = (j.get("streams") or [{}])[0]
+            d = st.get("duration") or (st.get("tags") or {}).get("DURATION")
+            if d and ":" in str(d):
+                h, m, sec = str(d).split(":")
+                return int(h) * 3600 + int(m) * 60 + float(sec)
+            return float(d) if d else None
+        return float(j["format"]["duration"])
+    except (ValueError, KeyError, IndexError):
+        return None
 
 
 def ttml_to_ass(xml_bytes, title="Subtitles"):
@@ -2913,6 +2976,7 @@ def download_one(url, a):
                         print(f"warning: subtitle {s['key']}.{s[kind]['ext']}: no cues found", file=sys.stderr)
                 except Exception as e:
                     print(f"warning: subtitle {s['key']}.{s[kind]['ext']}: {e}", file=sys.stderr)
+            events = shift_events(events, info.get("duration"))
             if events:
                 ass = work / f"{tag}.ass"
                 ass.write_text(write_ass(events, f"{title} ({name})", fontsize), encoding="utf-8")
@@ -3214,6 +3278,7 @@ def mtvdl_convert(files, a):
             if ttml:
                 try:
                     events, fontsize = ttml_to_events(ttml.read_bytes())
+                    events = shift_events(events, media_duration(src))
                     if events:
                         ass_file = out_dir / ("." + out_stem + ".ass")
                         ass_file.write_text(write_ass(events, title, fontsize), encoding="utf-8")
@@ -3411,6 +3476,67 @@ def repair_state(st, dry_run=False):
                 e["nfo"], e["is_episode"] = Path(new).stem + ".nfo", True
             st.dirty = True
     return n
+
+
+def fix_subs(a):
+    """MKVs whose subtitle tracks start after the end of the video (broadcast
+    time code 10:00:00, from versions up to 45): move the subtitles back by
+    whole hours. Rewritten in place (same inode: hard links stay valid)."""
+    import shutil
+    rc = 0
+    for f in a.files:
+        p = Path(f)
+        vdur = media_duration(p, "v:0")
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                            "stream=index,codec_type,start_time:stream_disposition", "-of", "json", str(p)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        streams = json.loads(r.stdout or "{}").get("streams", [])
+        if not vdur or not streams:
+            print(f"error: {f}: cannot read it", file=sys.stderr)
+            rc = 1
+            continue
+        shifts = {}
+        for st in streams:
+            if st.get("codec_type") != "subtitle":
+                continue
+            # MKV has no per-track start time: take the first packet's
+            r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(st["index"]),
+                                "-show_entries", "packet=pts_time", "-read_intervals", "%+#1",
+                                "-of", "csv=p=0", str(p)], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            try:
+                start = float((r.stdout.split() or ["x"])[0].strip(","))
+            except ValueError:
+                continue
+            if start >= max(vdur, 1800):
+                shifts[st["index"]] = int(start // 3600) * 3600
+        if not shifts:
+            print(f"ok:     {f}")
+            continue
+        print(f"{'would fix' if a.dry_run else 'fix'}:    {f}  (subtitles start "
+              f"{max(shifts.values()) // 3600} h too late)")
+        if a.dry_run:
+            continue
+        tmp = p.with_name(".fixsubs." + p.name)
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(p), "-map", "0", "-c", "copy"]
+        for st in streams:                  # keep default/forced/... exactly as they are
+            flags = [k for k, v in (st.get("disposition") or {}).items() if v == 1]
+            cmd += [f"-disposition:{st['index']}", "+".join(flags) or "0"]
+        for i, off in shifts.items():
+            cmd += [f"-bsf:{i}", f"setts=ts=PTS-{off}/TB"]
+        try:
+            run(cmd + [str(tmp)])
+            new_dur = media_duration(tmp)
+            if not new_dur or new_dur > vdur + 60:
+                raise RuntimeError(f"still {new_dur}s long")
+            shutil.copyfile(tmp, p)          # same inode: hard links keep pointing here
+            print(f"fixed:  {f}  ({new_dur:.0f}s)")
+        except Exception as e:
+            print(f"error: {f}: {e}", file=sys.stderr)
+            rc = 1
+        finally:
+            tmp.unlink(missing_ok=True)
+    return rc
 
 
 def purge(a):
@@ -3659,7 +3785,7 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,purge,selfupdate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,purge,fix-subs,selfupdate}")
 
     def epdata_opts(p):
         p.add_argument("--epdata", metavar="FILE",
@@ -3711,6 +3837,10 @@ def main():
     p.add_argument("--series", help="epdata.xml series (default: the directory name)")
     p.add_argument("--dry-run", action="store_true", help="only print what would be renamed")
     epdata_opts(p)
+    p = sub.add_parser("fix-subs", help="move subtitles that start hours after the video "
+                                        "(ARD broadcast time code) back, in place")
+    p.add_argument("files", nargs="+", metavar="FILE.mkv")
+    p.add_argument("--dry-run", action="store_true", help="only report")
     p = sub.add_parser("purge", help="delete all files of a download NAME (.id/.dup variants, "
                                      ".nfo, images) and forget it, to download it fresh")
     p.add_argument("name", help="file name without .mkv, e.g. F0981.Fünf_Minuten_Himmel.S2016E13")
@@ -3782,6 +3912,8 @@ def main():
         return epdata_rename(a)
     if a.cmd == "purge":
         return purge(a)
+    if a.cmd == "fix-subs":
+        return fix_subs(a)
     if a.cmd == "selfupdate":
         return selfupdate(a.yes)
     if a.cmd == "list-title":
@@ -3842,7 +3974,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 45)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 46)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3876,6 +4008,19 @@ if __name__ == "__main__":
 #                               only before the first other output for that
 #                               video; drop "skip: ..." lines; the final
 #                               "=== N ok" line adds "(K skipped quietly)".
+#     Subtitle times: subtract TTML ebuttm:documentStartOfProgramme (e.g.
+#                               10:00:00:00); then if the first cue starts
+#                               at or after max(video duration, 1800 s)
+#                               shift all cues back by whole hours (note).
+#     fix-subs FILE.mkv... [--dry-run]: ffprobe video duration (stream
+#                               DURATION tag) and each subtitle stream's
+#                               first packet time (MKV start_time is 0); for
+#                               subtitle streams starting >= max(duration,
+#                               1800 s): ffmpeg -map 0 -c copy with
+#                               -bsf:<index> setts=ts=PTS-<whole hours>/TB
+#                               into .fixsubs.<name>, check the new duration,
+#                               then copy the content over the original
+#                               (same inode, hard links stay); ok/fix lines.
 #     purge NAME [--dry-run] [--yes]: NAME without .mkv; delete every file
 #                               NAME + "." or "-" ... whose longest MKV-name
 #                               prefix is NAME or NAME.id* (or none), remove
