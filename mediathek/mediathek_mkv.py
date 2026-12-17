@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 48
+#   - fix-subs reads the MKV names from stdin (find ... | mediathek_mkv.py
+#     fix-subs [--dry-run]) and prints OK / NEEDFIX / FIXED <file>, as the
+#     one-off fixsubs.py; UTF-8 and Latin-1 file names both work.
+#
 # Version 47
 #   - fix-subs replaces the file by an atomic rename of the fixed copy
 #     (owner and permissions kept) instead of copying it into the original:
@@ -436,9 +441,10 @@ Usage:
   mediathek_mkv.py epdata-rename [--dry-run] [--series NAME]
                                                   rename downloads in this directory to
                                                   F<nr>.<title>.<SssEee> from epdata.xml
-  mediathek_mkv.py fix-subs FILE.mkv... [--dry-run]
+  find DIR -name '*.mkv' | mediathek_mkv.py fix-subs [--dry-run]
                                                   subtitles that start hours after the
-                                                  video (broadcast time code) moved back
+                                                  video (broadcast time code) moved back;
+                                                  prints OK / NEEDFIX / FIXED <file>
   mediathek_mkv.py purge NAME [--dry-run] [--yes] delete all files of download NAME (incl.
                                                   .id/.dup variants, .nfo, images), forget
                                                   it in .mediathek_mkv.json (log kept)
@@ -457,7 +463,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 47
+VERSION = 48
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -3483,27 +3489,33 @@ def repair_state(st, dry_run=False):
 
 
 def fix_subs(a):
-    """MKVs whose subtitle tracks start after the end of the video (broadcast
-    time code 10:00:00, from versions up to 45): move the subtitles back by
-    whole hours. The fixed copy replaces the file by an atomic rename."""
+    """MKVs (names from stdin, one per line) whose subtitle tracks start after
+    the end of the video (broadcast time code 10:00:00, versions up to 45):
+    move those tracks back by whole hours (-c copy, flags kept); the fixed
+    copy replaces the file by an atomic rename. Prints OK / NEEDFIX (with
+    --dry-run) / FIXED <file>; problems as ERROR <file>: ... on stderr."""
     import shutil
-    rc = 0
-    for f in a.files:
-        p = Path(f)
+
+    def out(word, name, err=False):
+        # names as raw bytes: UTF-8 and Latin-1 (Samba) names come out as they are
+        stream = sys.stderr if err else sys.stdout
+        stream.flush()
+        stream.buffer.write(word.encode() + b" " + os.fsencode(name) + b"\n")
+        stream.buffer.flush()
+
+    def check(p):
         vdur = media_duration(p, "v:0")
         r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                            "stream=index,codec_type,start_time:stream_disposition", "-of", "json", str(p)],
+                            "stream=index,codec_type:stream_disposition", "-of", "json", str(p)],
                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         streams = json.loads(r.stdout or "{}").get("streams", [])
         if not vdur or not streams:
-            print(f"error: {f}: cannot read it", file=sys.stderr)
-            rc = 1
-            continue
+            raise RuntimeError("cannot read it")
         shifts = {}
         for st in streams:
             if st.get("codec_type") != "subtitle":
                 continue
-            # MKV has no per-track start time: take the first packet's
+            # MKV stores no start time per track: take the first packet's
             r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(st["index"]),
                                 "-show_entries", "packet=pts_time", "-read_intervals", "%+#1",
                                 "-of", "csv=p=0", str(p)], capture_output=True, text=True,
@@ -3514,38 +3526,52 @@ def fix_subs(a):
                 continue
             if start >= max(vdur, 1800):
                 shifts[st["index"]] = int(start // 3600) * 3600
-        if not shifts:
-            print(f"ok:     {f}")
-            continue
-        print(f"{'would fix' if a.dry_run else 'fix'}:    {f}  (subtitles start "
-              f"{max(shifts.values()) // 3600} h too late)")
-        if a.dry_run:
-            continue
+        return vdur, streams, shifts
+
+    def fix(p, vdur, streams, shifts):
         tmp = p.with_name(".fixsubs." + p.name)
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(p), "-map", "0", "-c", "copy"]
-        for st in streams:                  # keep default/forced/... exactly as they are
-            flags = [k for k, v in (st.get("disposition") or {}).items() if v == 1]
-            cmd += [f"-disposition:{st['index']}", "+".join(flags) or "0"]
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+               "-i", str(p), "-map", "0", "-c", "copy"]
         for i, off in shifts.items():
             cmd += [f"-bsf:{i}", f"setts=ts=PTS-{off}/TB"]
+        for st in streams:                  # keep default/forced/... as they are
+            flags = [k for k, v in (st.get("disposition") or {}).items() if v == 1]
+            cmd += [f"-disposition:{st['index']}", "+".join(flags) or "0"]
         try:
-            run(cmd + [str(tmp)])
-            new_dur = media_duration(tmp)
-            if not new_dur or new_dur > vdur + 60:
-                raise RuntimeError(f"still {new_dur}s long")
-            stt = p.stat()                   # keep owner and permissions
+            subprocess.run(cmd + [str(tmp)], check=True)
+            d = media_duration(tmp)
+            if not d or d > vdur + 60:
+                raise RuntimeError(f"result still {d}s long, original left alone")
+            stt = p.stat()                  # keep owner and permissions
             shutil.copymode(p, tmp)
             try:
                 os.chown(tmp, stt.st_uid, stt.st_gid)
             except OSError:
                 pass
-            os.replace(tmp, p)               # atomic: the original is never half written
-            print(f"fixed:  {f}  ({new_dur:.0f}s)")
-        except Exception as e:
-            print(f"error: {f}: {e}", file=sys.stderr)
-            rc = 1
+            os.replace(tmp, p)              # atomic: the original is never half written
         finally:
             tmp.unlink(missing_ok=True)
+
+    rc = 0
+    for line in sys.stdin.buffer:
+        name = os.fsdecode(line.rstrip(b"\r\n"))
+        if not name.strip():
+            continue
+        p = Path(name)
+        try:
+            vdur, streams, shifts = check(p)
+            if not shifts:
+                out("OK", name)
+            elif a.dry_run:
+                out("NEEDFIX", name)
+            else:
+                fix(p, vdur, streams, shifts)
+                out("FIXED", name)
+        except Exception as e:
+            sys.stderr.flush()
+            sys.stderr.buffer.write(b"ERROR " + os.fsencode(name) + b": " + str(e).encode() + b"\n")
+            sys.stderr.buffer.flush()
+            rc = 1
     return rc
 
 
@@ -3847,10 +3873,9 @@ def main():
     p.add_argument("--series", help="epdata.xml series (default: the directory name)")
     p.add_argument("--dry-run", action="store_true", help="only print what would be renamed")
     epdata_opts(p)
-    p = sub.add_parser("fix-subs", help="move subtitles that start hours after the video "
-                                        "(ARD broadcast time code) back")
-    p.add_argument("files", nargs="+", metavar="FILE.mkv")
-    p.add_argument("--dry-run", action="store_true", help="only report")
+    p = sub.add_parser("fix-subs", help="MKV names from stdin: move subtitles that start hours "
+                                        "after the video (ARD broadcast time code) back")
+    p.add_argument("--dry-run", action="store_true", help="only report OK / NEEDFIX")
     p = sub.add_parser("purge", help="delete all files of a download NAME (.id/.dup variants, "
                                      ".nfo, images) and forget it, to download it fresh")
     p.add_argument("name", help="file name without .mkv, e.g. F0981.Fünf_Minuten_Himmel.S2016E13")
@@ -3984,7 +4009,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 47)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 48)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4022,7 +4047,10 @@ if __name__ == "__main__":
 #                               10:00:00:00); then if the first cue starts
 #                               at or after max(video duration, 1800 s)
 #                               shift all cues back by whole hours (note).
-#     fix-subs FILE.mkv... [--dry-run]: ffprobe video duration (stream
+#     fix-subs [--dry-run]: MKV names from stdin (raw bytes, os.fsdecode, any
+#                               encoding); print OK / NEEDFIX (dry run) /
+#                               FIXED <name> (name bytes as given), errors
+#                               as ERROR <name>: ... on stderr. ffprobe video duration (stream
 #                               DURATION tag) and each subtitle stream's
 #                               first packet time (MKV start_time is 0); for
 #                               subtitle streams starting >= max(duration,
