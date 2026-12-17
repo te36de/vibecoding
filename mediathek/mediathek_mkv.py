@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 41
+#   - ARD listing summary starts with the number of videos listed, then the
+#     numbered ones ("ard: Tatort: 294 videos listed; numbered: 0 seasons,
+#     0 episodes; 294 without number; skipped ...").
+#
 # Version 40
 #   - Several videos with the same file name (ARD publishes some films under
 #     two IDs, or two titles map to the same epdata episode) are no longer
@@ -401,7 +406,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 40
+VERSION = 41
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1332,8 +1337,9 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
                 else:
                     specials.append(u)
     episodes.sort()
-    print(f"ard: {j.get('title') or show}: {n_seasons} seasons, {len(episodes)} episodes, "
-          f"{len(specials)} specials/extras; skipped {skipped['variant']} AD/DGS versions "
+    print(f"ard: {j.get('title') or show}: {len(episodes) + len(specials)} videos listed; "
+          f"numbered: {n_seasons} seasons, {len(episodes)} episodes; "
+          f"{len(specials)} without number; skipped {skipped['variant']} AD/DGS versions "
           f"(--variants), {skipped['trailer']} trailers (--trailers), "
           f"{skipped['extra']} extras (--extras)"
           + (f", {skipped['duplicate']} duplicates" if skipped["duplicate"] else "")
@@ -1413,7 +1419,8 @@ def ard_html_play_urls(index_url, trailers=False, extras=False, variants=False):
         else:
             specials.append(u)
     episodes.sort()
-    print(f"ard: yt-dlp {n_yt} entries; {len(episodes)} episodes, {len(specials)} specials"
+    print(f"ard: {len(episodes) + len(specials)} videos listed (yt-dlp {n_yt} entries); "
+          f"numbered: {len(episodes)} episodes; {len(specials)} without number"
           f", skipped {skipped['variant']} AD/DGS versions (--variants)"
           f" and {skipped['trailer']} trailers (--trailers)", file=sys.stderr)
     urls = [u for _, u in episodes] + specials
@@ -3576,7 +3583,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 40)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 41)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3780,7 +3787,8 @@ if __name__ == "__main__":
 #   true, its widgets paged like above (the API gives 100 per page); show
 #   slug from each teaser's show.title; ignore coreAssetType there (real
 #   episodes are typed as bonus content), skip only versions and trailers by
-#   title; no SxxEyy: keep ARD's order. Titles with "Pen&Paper"/"Pen &
+#   title; no SxxEyy: keep ARD's order. Summary line: "<title>: N videos
+#   listed; numbered: S seasons, E episodes; X without number; skipped ...". Titles with "Pen&Paper"/"Pen &
 #   Paper" (any case/spacing) count as extras (--extras), in series and
 #   collections; "(Fassung ab 16)" is no version.
 #   If the API fails, fall back to the older method (also skipping entries
