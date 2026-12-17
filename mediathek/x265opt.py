@@ -2,6 +2,18 @@
 # ============================================================================
 # x265opt.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 4
+#   - --codec av1: AV1 with SVT-AV1 (libsvtav1, software encoder; never a
+#     hardware encoder), also in a list such as x264,x265,av1. Always
+#     10-bit (yuv420p10le), keyint 4 s via -g, colour via ffmpeg's colour
+#     options. Own presets --av1-presets (SVT numbers 0..13, default
+#     8,6,4) and CRF range --av1-crf-min/--av1-crf-max (default 20..50);
+#     --av1-params passes -svtav1-params. Cache <input>.x265opt.av1.json.
+#   - VMAF: when the encode has more bits than the source (10-bit AV1 of
+#     an 8-bit source), both sides are converted to yuv420p10le first
+#     (exact for the 8-bit reference).
+#   - --presets / --crf-min / --crf-max now apply to x264 and x265 only.
+#
 # Version 3
 #   - Command "compare ORIGINAL CONVERTED": VMAF evaluation of a conversion
 #     made elsewhere, no encoding. Same segments (positions from the
@@ -38,7 +50,8 @@
 x265opt.py - find the best x265 (or x264) settings for re-encoding a video.
 
 For each preset (veryfast, faster, fast, medium, slow) and each codec
-(--codec x265, x264 or x264,x265 for a comparison) find the highest CRF
+(--codec x265, x264, av1 or a list such as x264,x265,av1 for a comparison;
+av1 = SVT-AV1 in 10 bit with numeric presets, --av1-presets) find the highest CRF
 whose result is still "indistinguishable" from the original by VMAF:
 mean >= 95 and 1% low (average of the worst 1% of frames) > 90.
 
@@ -60,11 +73,11 @@ Commands:
                       same segments, VMAF mean / 1% low and target check
   x265opt.py selfupdate [--yes]
 
-Interrupted runs continue from the cache <input>.x265opt.json (x264:
-<input>.x265opt.x264.json; --fresh ignores it). Full log of every trial:
+Interrupted runs continue from the cache <input>.x265opt.json (x264, av1:
+<input>.x265opt.x264.json, .av1.json; --fresh ignores it). Full log of every trial:
 <input>.x265opt.log.
 
-Needs ffmpeg/ffprobe with libx265 (and/or libx264) and libvmaf (looked for in
+Needs ffmpeg/ffprobe with libx265 (and/or libx264, libsvtav1) and libvmaf (looked for in
 /usr/local/ffmpeg/bin, then PATH); Python standard library only.
 """
 import argparse
@@ -78,9 +91,10 @@ import sys
 import tempfile
 import time
 
-VERSION = 3
+VERSION = 4
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/x265opt.py"
-CODECS = {"x265": "libx265", "x264": "libx264"}
+CODECS = {"x265": "libx265", "x264": "libx264", "av1": "libsvtav1"}
+AV1_PRESETS = ["8", "6", "4"]
 PRESETS = ["veryfast", "faster", "fast", "medium", "slow"]
 ALL_PRESETS = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium",
                "slow", "slower", "veryslow", "placebo"]
@@ -257,8 +271,12 @@ class Job:
         src = self.segs[i][0]
         dst = os.path.join(self.tdir, f"enc{i}.{codec}.{preset}.crf{crf:g}.mkv")
         vf = ["-vf", "framestep=2"] if self.is50 else []
-        pix = "yuv420p10le" if self.ten else "yuv420p"
-        if codec == "x264":
+        pix = "yuv420p10le" if self.enc_ten(codec) else "yuv420p"
+        if codec == "av1":
+            params = ["-crf", f"{crf:g}", "-g", str(4 * max(1, round(self.out_fps)))]
+            if self.args.av1_params:
+                params += ["-svtav1-params", self.args.av1_params]
+        elif codec == "x264":
             params = ["-x264-params", x264_params(crf, self.out_fps, self.args.x264_params)]
         else:
             params = ["-x265-params", x265_params(self.v, crf, self.out_fps, self.args.x265_params)]
@@ -272,9 +290,15 @@ class Job:
             sys.exit(f"error: {codec} encode failed: {r.stderr.strip()[-500:]}\n  {' '.join(cmd)}")
         return dst, el
 
-    def vmaf(self, dst, i):
+    def enc_ten(self, codec):
+        """encode in 10 bit? (AV1 always, others like the source)"""
+        return self.ten or codec == "av1"
+
+    def vmaf(self, dst, i, codec):
         src = self.segs[i][0]
         tb = f"settb=1/{round(self.out_fps * 1000)},setpts=N*1000"   # frame-by-frame pairing
+        if self.enc_ten(codec) and not self.ten:     # 10-bit encode of 8-bit source:
+            tb = "format=yuv420p10le," + tb          # compare both in 10 bit (exact for ref)
         ref = ("framestep=2," if self.is50 else "") + tb
         lavfi = (f"[0:v:0]{tb}[d];[1:v:0]{ref}[r];[d][r]libvmaf=model=version={self.model}"
                  f":n_threads={os.cpu_count() or 4}:n_subsample={self.args.subsample}"
@@ -299,7 +323,7 @@ class Job:
             enc += el
             nbytes += os.path.getsize(dst)
             log(f"\r  {preset:8s} crf {crf:<4g} segment {i + 1}/{len(self.segs)} VMAF ...      ", end="")
-            scores += self.vmaf(dst, i)
+            scores += self.vmaf(dst, i, codec)
             os.remove(dst)
         print("\r" + " " * 60 + "\r", end="")
         s = sorted(scores)
@@ -320,7 +344,7 @@ def line(preset, crf, r, orig, content):
 
 def search(job, codec, cache, a):
     results = {}
-    lo, hi = a.crf_min, a.crf_max
+    lo, hi = a.crf_range[codec]
 
     def get(preset, crf):
         k = f"{preset}/{crf:g}"
@@ -337,7 +361,7 @@ def search(job, codec, cache, a):
         return r
 
     prev = None
-    for preset in a.presets:
+    for preset in a.codec_presets[codec]:
         log(f"\n{codec} {preset}:")
         tried = {}
         if prev is None:                    # binary search: highest passing CRF in [lo, hi]
@@ -647,6 +671,8 @@ def main():
   {me} film.mkv                        all five presets, default target
   {me} film.mkv --presets medium,slow  only these
   {me} film.mkv --codec x264,x265      compare x264 with x265
+  {me} film.mkv --codec x265,av1 --presets fast,medium --av1-presets 8,6
+                                       x265 against AV1 (SVT-AV1)
   {me} compare film.mkv conv.mkv       only evaluate a conversion made elsewhere
   {me} film.mkv --mean 93 --low 88     "good enough" instead of indistinguishable
   {me} selfupdate                      update from GitHub
@@ -660,16 +686,24 @@ version {VERSION}""")
                    help="the 1%% low must be above this (default 90: no visible dips in hard scenes)")
     g = ap.add_argument_group("search")
     g.add_argument("--codec", default="x265", metavar="C",
-                   help="x265, x264 or a comma-separated list such as x264,x265 to compare "
-                        "(default x265)")
+                   help="x265, x264, av1 (SVT-AV1, software, 10 bit) or a comma-separated "
+                        "list such as x264,x265,av1 to compare (default x265)")
     g.add_argument("--presets", default=",".join(PRESETS),
-                   help="comma-separated x265 presets (default %(default)s)")
-    g.add_argument("--crf-min", type=int, default=16, help="lowest CRF tried (default 16)")
-    g.add_argument("--crf-max", type=int, default=34, help="highest CRF tried (default 34)")
+                   help="comma-separated x264/x265 presets (default %(default)s)")
+    g.add_argument("--crf-min", type=int, default=16, help="lowest x264/x265 CRF tried (default 16)")
+    g.add_argument("--crf-max", type=int, default=34, help="highest x264/x265 CRF tried (default 34)")
+    g.add_argument("--av1-presets", default=",".join(AV1_PRESETS), metavar="P",
+                   help="comma-separated SVT-AV1 presets 0..13, faster first "
+                        "(default %(default)s)")
+    g.add_argument("--av1-crf-min", type=int, default=20, help="lowest AV1 CRF tried (default 20)")
+    g.add_argument("--av1-crf-max", type=int, default=50, help="highest AV1 CRF tried (default 50)")
     g.add_argument("--x265-params", default="", metavar="P",
                    help="extra x265 parameters for all encodes, e.g. 'aq-mode=3' or 'tune=grain'")
     g.add_argument("--x264-params", default="", metavar="P",
                    help="extra x264 parameters for all encodes, e.g. 'aq-mode=3' or 'psy-rd=1.0,0.15'")
+    g.add_argument("--av1-params", default="", metavar="P",
+                   help="extra SVT-AV1 parameters (-svtav1-params), e.g. 'tune=0' or "
+                        "'enable-overlays=1:scd=1'")
     g = ap.add_argument_group("segments and VMAF")
     g.add_argument("--segments", type=int, default=4, help="number of segments (default 4)")
     g.add_argument("--seglen", type=float, default=60, metavar="S",
@@ -688,7 +722,7 @@ version {VERSION}""")
 
     a.codecs = [c.strip().lower() for c in a.codec.split(",") if c.strip()]
     if not a.codecs or [c for c in a.codecs if c not in CODECS]:
-        ap.error(f"--codec: use x265, x264 or both comma-separated (got {a.codec!r})")
+        ap.error(f"--codec: use x265, x264, av1 or a comma-separated list (got {a.codec!r})")
     a.codecs = list(dict.fromkeys(a.codecs))
     a.presets = [p.strip() for p in a.presets.split(",") if p.strip()]
     bad = [p for p in a.presets if p not in ALL_PRESETS]
@@ -696,6 +730,14 @@ version {VERSION}""")
         ap.error(f"unknown preset(s): {', '.join(bad)}")
     if a.crf_min > a.crf_max:
         ap.error("--crf-min is larger than --crf-max")
+    a.av1_presets = [p.strip() for p in a.av1_presets.split(",") if p.strip()]
+    if [p for p in a.av1_presets if not (p.isdigit() and 0 <= int(p) <= 13)]:
+        ap.error("--av1-presets: SVT-AV1 presets are numbers 0..13")
+    if not 0 <= a.av1_crf_min <= a.av1_crf_max <= 63:
+        ap.error("--av1-crf-min/--av1-crf-max: need 0 <= min <= max <= 63")
+    a.codec_presets = {"x265": a.presets, "x264": a.presets, "av1": a.av1_presets}
+    a.crf_range = {"x265": (a.crf_min, a.crf_max), "x264": (a.crf_min, a.crf_max),
+                   "av1": (a.av1_crf_min, a.av1_crf_max)}
     if not os.path.isfile(a.input):
         sys.exit(f"error: {a.input}: no such file")
     find_tools(a.ffmpeg_dir, a.codecs)
@@ -718,7 +760,8 @@ version {VERSION}""")
     log(f"{os.path.basename(a.input)}: {v.get('codec_name')} {v.get('width')}x{v.get('height')} "
         f"{v.get('pix_fmt')} {job.fps:.3f} fps, {dur / 60:.1f} min")
     log(f"re-encode: {'/'.join(a.codecs)} at {job.out_fps:g} fps" + (" (50 fps -> framestep=2)" if job.is50 else "") +
-        f", {'10' if job.ten else '8'} bit; VMAF model {job.model}; target mean >= {a.mean:g}, "
+        f", {'10' if job.ten else '8'} bit" + (" (av1: 10 bit)" if "av1" in a.codecs and not job.ten else "") +
+        f"; VMAF model {job.model}; target mean >= {a.mean:g}, "
         f"1% low > {a.low:g}")
 
     def cleanup(*_):
@@ -748,14 +791,14 @@ version {VERSION}""")
     log(f"{'codec':5s} {'preset':9s} {'CRF':>4s} {'VMAF':>6s} {'1%low':>6s} {'size':>6s} "
         f"{'saved':>6s} {'speed':>6s}  est. full size")
     for codec in a.codecs:
-        for p in a.presets:
+        for p in a.codec_presets[codec]:
             crf, r = res[codec][p]
             if r is None:
                 log(f"{codec:5s} {p:9s}  (no result)")
                 continue
             full = os.path.getsize(a.input) * r["bytes"] / job.orig_bytes
             fs = f"{full / 1e9:.2f} GB" if full >= 1e9 else f"{full / 1e6:.0f} MB"
-            log(f"{codec:5s} {p:9s} {('<' + str(a.crf_min)) if crf is None else crf:>4} {r['mean']:6.2f} "
+            log(f"{codec:5s} {p:9s} {('<' + str(a.crf_range[codec][0])) if crf is None else crf:>4} {r['mean']:6.2f} "
                 f"{r['low1']:6.2f} {100 * r['bytes'] / job.orig_bytes:5.1f}% "
                 f"{100 - 100 * r['bytes'] / job.orig_bytes:5.1f}% {job.content / r['enc']:5.2f}x  {fs}" +
                 ("  (target not reached)" if crf is None else ""))
@@ -768,7 +811,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 3)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 4)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -819,6 +862,14 @@ if __name__ == "__main__":
 #     its own cache (x265: <input>.x265opt.json with the same key as
 #     before, so old caches stay valid; x264: <input>.x265opt.x264.json).
 #     The final table has a codec column, codecs in the given order.
+#   - --codec av1: SVT-AV1 (libsvtav1, software only), always 10-bit
+#     yuv420p10le, -crf, -g of 4 s, -preset from --av1-presets (numbers
+#     0..13, default 8,6,4, faster first; the same step search), CRF range
+#     --av1-crf-min/--av1-crf-max (default 20..50, max 63), --av1-params
+#     -> -svtav1-params, cache <input>.x265opt.av1.json. --presets and
+#     --crf-min/--crf-max apply to x264/x265 only. When the encode is
+#     10-bit but the source 8-bit, VMAF gets format=yuv420p10le on both
+#     sides before the frame pairing.
 #   - Command "compare ORIGINAL CONVERTED" (first parameter): no encoding,
 #     only VMAF of a conversion made by any tool against its original,
 #     same segment positions (from the original's runtime; --segments,
