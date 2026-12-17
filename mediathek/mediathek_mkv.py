@@ -2,6 +2,13 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 37
+#   - epdata-rename updated only one entry of .mediathek_mkv.json when ARD
+#     has the same film under two URLs (both pointing to one file); the other
+#     kept the old name and list-download then warned "seemingly deleted".
+#     Now all entries follow, and epdata-rename (also --dry-run, to show)
+#     repairs such entries from its "renamed" log.
+#
 # Version 36
 #   - ARD: videos with "Pen&Paper" / "Pen & Paper" in the title (Tatort's
 #     role-play videos) are extras, listed only with --extras.
@@ -369,7 +376,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 36
+VERSION = 37
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -3061,11 +3068,11 @@ def epdata_rename(a):
         if best:
             owner.setdefault(best, []).append(f)
     st = State() if Path(STATE_FILE).exists() else None
-    by_file = {}
+    by_file = {}        # one file can belong to several URLs (ARD publishes some twice)
     if st:
         for k, e in st.data["episodes"].items():
             if e.get("file"):
-                by_file[e["file"]] = e
+                by_file.setdefault(e["file"], []).append(e)
     plan, taken, kept = [], set(files), []
     for stem in stems:
         if re.match(r"F\d{4}", stem):
@@ -3099,8 +3106,10 @@ def epdata_rename(a):
         for f, why in kept:
             print(f"unchanged: {f}  ({why})", file=sys.stderr)
 
+    fixed = repair_state(st, a.dry_run) if st else 0
     if a.dry_run:
-        report(f"=== {len(plan)} to rename, {len(kept)} kept (dry run, nothing changed)")
+        report(f"=== {len(plan)} to rename, {len(kept)} kept"
+               + (f", {fixed} {STATE_FILE} entries to fix" if fixed else "") + " (dry run, nothing changed)")
         return 0
     import collections
     studios = collections.Counter()
@@ -3111,8 +3120,7 @@ def epdata_rename(a):
             studios[root.findtext("studio")] += 1
             write_xml(new + ".nfo", epdata_nfo(root, s, e))
         if st:
-            se = by_file.get(stem + ".mkv")
-            if se:
+            for se in by_file.get(stem + ".mkv", []):
                 se["file"] = new + ".mkv"
                 if root is not None:
                     se["nfo"], se["is_episode"] = new + ".nfo", True
@@ -3126,8 +3134,39 @@ def epdata_rename(a):
         print("wrote: tvshow.nfo", file=sys.stderr)
     if st:
         st.save()
-    report(f"=== {len(plan)} renamed, {len(kept)} kept")
+    report(f"=== {len(plan)} renamed, {len(kept)} kept"
+           + (f", {fixed} {STATE_FILE} entries fixed" if fixed else ""))
     return 0
+
+
+def repair_state(st, dry_run=False):
+    """entries of .mediathek_mkv.json whose file is gone but was renamed
+    (log "renamed" old -> file, followed in chains) get the current name;
+    versions up to 36 updated only one of several URLs sharing a file"""
+    moved = {}
+    for ev in st.data["log"]:
+        if ev.get("event") == "renamed" and ev.get("old") and ev.get("file"):
+            moved[ev["old"]] = ev["file"]
+    n = 0
+    for e in st.data["episodes"].values():
+        f = e.get("file")
+        if not f or Path(f).exists() or f not in moved:
+            continue
+        new, seen = f, set()
+        while new in moved and new not in seen:
+            seen.add(new)
+            new = moved[new]
+        if not Path(new).exists():
+            continue
+        print(f"{'would fix' if dry_run else 'fixed'}: {STATE_FILE}: {f} -> {new}", file=sys.stderr)
+        n += 1
+        if not dry_run:
+            e["file"] = new
+            old_nfo = Path(f).stem + ".nfo"
+            if e.get("nfo") == old_nfo and Path(Path(new).stem + ".nfo").exists():
+                e["nfo"], e["is_episode"] = Path(new).stem + ".nfo", True
+            st.dirty = True
+    return n
 
 
 def selfupdate(assume_yes=False):
@@ -3381,7 +3420,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 36)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 37)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3740,7 +3779,10 @@ if __name__ == "__main__":
 #     directory not yet named F<digits>, match by its .nfo title and plot
 #     (else the file name), rename the MKV and all files starting with its
 #     name + "." or "-" (longest MKV name wins), keep files whose new name
-#     exists, rewrite the .nfo as episode (keeping all fields); after the
+#     exists, rewrite the .nfo as episode (keeping all fields; update every
+#     state entry with that file, several URLs can share one); repair state
+#     entries whose file is gone but appears as "old" in a "renamed" log
+#     event (follow chains, only if the new file exists); after the
 #     summary line list every unchanged file with the reason; update file/
 #     nfo/is_episode in .mediathek_mkv.json and log "renamed", write a
 #     tvshow.nfo with title and the most common studio if missing.
