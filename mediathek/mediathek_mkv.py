@@ -2,6 +2,13 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 53
+#   - ZDF and ARTE listings print the same summary line as ARD:
+#     "zdf|arte: <title>: N videos listed; numbered: S seasons, E episodes;
+#     X without number; skipped T trailers (--trailers), X extras (--extras)"
+#     (ARTE: trailers only, then its sub-collections) instead of "series: N
+#     episodes" / "arte: <title>; sub-collections: ...; N videos".
+#
 # Version 52
 #   - Polizeiruf 110 (EPDATA_MIN_MINUTES, 42 min): in ARD lists, videos
 #     shorter than that which epdata.xml does not know are dropped silently
@@ -505,7 +512,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 52
+VERSION = 53
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1220,23 +1227,27 @@ def zdf_play_urls(index_url, trailers=False, extras=False):
     base = index_url.split("?")[0].split("#")[0]
     is_series = "/serien/" in base
     html = http_get(index_url)
+    title = meta_tag(html, "og:title") or base.rstrip("/").rsplit("/", 1)[-1]
+    title = re.split(r"\s+[-|]\s+(?:Staffel\s+\d+|.*jetzt streamen|ZDF\w*)", title)[0].strip()
     pages = [html]
+    n_trailers, n_extras, numbered, keep = 0, 0, [], []
     with ThreadPoolExecutor(max_workers=8) as ex:
         if is_series:
             seasons = list(dict.fromkeys(SEASONS_RE.findall(html.replace('\\"', '"'))))
             if len(seasons) > 1:
-                print(f"series: {len(seasons)} seasons", file=sys.stderr)
                 pages += list(ex.map(lambda n: http_get(f"{base}?staffel={n}"), seasons))
-        urls, parents = [], set()
+        urls, parents, trailer_keys = [], set(), set()
         for page in pages:
             for path in dict.fromkeys(DIRECT_RE.findall(page)):
                 section, parent, slug = path.split("/")
                 if not trailers and re.match(r"trailer(?:-|$)", slug):
+                    trailer_keys.add(slug)
                     continue
                 u = f"{ZDF}/play/{path}"
                 if u not in urls:
                     urls.append(u)
                     parents.add(f"/{section}/{parent}")
+        n_trailers = len(trailer_keys)
         movies = [m for m in dict.fromkeys(MOVIE_RE.findall(html)) if m not in parents]
         urls += [u for u in ex.map(zdf_play_url, movies) if u and u not in urls]
 
@@ -1253,9 +1264,14 @@ def zdf_play_urls(index_url, trailers=False, extras=False):
                 keep = [u for u in rest if extras or (trailers and re.search(r"/trailer(?:-|/|$)", u))]
                 for u in rest:
                     if u not in keep:
+                        n_extras += 1
                         print(f"skipped (no episode number, use --extras): {u}", file=sys.stderr)
                 urls = [u for n, u in numbered] + keep
-                print(f"series: {len(numbered)} episodes", file=sys.stderr)
+    n_seasons = len({n[0] for n, u in numbered})
+    print(f"zdf: {title}: {len(urls)} videos listed; "
+          f"numbered: {n_seasons} seasons, {len(numbered)} episodes; "
+          f"{len(urls) - len(numbered)} without number; skipped "
+          f"{n_trailers} trailers (--trailers), {n_extras} extras (--extras)", file=sys.stderr)
     if not urls:
         print(f"warning: no video links found in {index_url}", file=sys.stderr)
     return urls
@@ -1629,6 +1645,11 @@ def arte_playlist(lang, rc):
     return title, items
 
 
+def base_title(title):
+    """series title without " - Staffel N" """
+    return re.sub(r"\s+-\s+Staffel\s+\d+\s*$", "", title or "").strip()
+
+
 def arte_play_urls(index_url, trailers=False):
     """Episodes of an ARTE collection (RC-...) including all its season
     sub-collections. Sub-collections are recognised among the RC links of the
@@ -1661,8 +1682,8 @@ def arte_play_urls(index_url, trailers=False):
             colls.append((x, t, its))
     colls.sort(key=lambda c: c[0])            # RC numbers follow the season order
 
-    urls, seen, n_trailers = [], set(), 0
-    for _, ctitle, its in colls:
+    urls, seen, n_trailers, n_numbered, season_nos = [], set(), 0, 0, set()
+    for ci, (_, ctitle, its) in enumerate(colls):
         def epno(it):
             m = ARTE_TITLE_RE.match(it[1])
             return int(m.group(3)) if m else 0
@@ -1674,9 +1695,15 @@ def arte_play_urls(index_url, trailers=False):
                 n_trailers += 1
                 continue
             urls.append(link)
+            m = ARTE_TITLE_RE.match(t)
+            if m:
+                n_numbered += 1
+                season_nos.add(int(m.group(2)) if m.group(2) else ci + 1)
     names = ", ".join(f"{c[1]} [{len(c[2])}]" for c in colls[1:]) or "-"
-    print(f"arte: {title}; sub-collections: {names}; {len(urls)} videos"
-          + (f", skipped {n_trailers} trailers (--trailers)" if n_trailers else ""), file=sys.stderr)
+    print(f"arte: {base_title(title)}: {len(urls)} videos listed; "
+          f"numbered: {len(season_nos)} seasons, {n_numbered} episodes; "
+          f"{len(urls) - n_numbered} without number; skipped {n_trailers} trailers (--trailers); "
+          f"sub-collections: {names}", file=sys.stderr)
     if not urls:
         print(f"warning: no video links found in {index_url}", file=sys.stderr)
     return urls
@@ -4210,7 +4237,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 52)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 53)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4498,6 +4525,12 @@ if __name__ == "__main__":
 #   e.g. "Westend Girl"). Order collections by RC number, items by the
 #   "(k/M)" in their title, deduplicate by programme id, skip trailers
 #   unless --trailers.
+#   ZDF and ARTE print the same summary line as ARD (stderr): "zdf: <title>:
+#   N videos listed; numbered: S seasons, E episodes; X without number;
+#   skipped T trailers (--trailers), X extras (--extras)" (ZDF title: og:title
+#   without " - ZDF..."/" - Staffel N"; ARTE: title without " - Staffel N",
+#   numbered = "(k/M)" titles, season from "Staffel N" else collection order,
+#   only trailers skipped, then "; sub-collections: <title> [count], ...").
 #
 # Prompt 3 (list-validate):
 #   Store a table VALIDATE {index_url: [expected play URLs]} in the script
