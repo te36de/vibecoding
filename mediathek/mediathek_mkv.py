@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 39
+#   - New command download-all [URL]: like download (one URL, or URLs from
+#     stdin), then download-metadata for the same URLs (.nfo and images
+#     written where missing). Takes the download options and --series-url.
+#
 # Version 38
 #   - list-title --url: print each file name with its video URL (tab
 #     separated), e.g. to find the Mediathek page of a downloaded file.
@@ -373,6 +378,8 @@ Usage:
                                                   offer to replace this file if newer
   mediathek_mkv.py download [URL] [opts]          download one URL; without URL read
                                                   URLs line by line from stdin
+  mediathek_mkv.py download-all [URL] [opts]      download, then write the Kodi .nfo +
+                                                  images for each URL (if missing)
   opts: [-o OUT.mkv] [--info-json INFO.json] [--prefer-codec hevc] [--max-height N]
         [--keep] [--dry-run] [--epdata FILE] [--no-epdata]
   (-o and --info-json only for a single download)
@@ -382,7 +389,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 38
+VERSION = 39
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -3269,7 +3276,7 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-metadata,mtvdl-convert,epdata-rename,selfupdate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,selfupdate}")
 
     def epdata_opts(p):
         p.add_argument("--epdata", metavar="FILE",
@@ -3342,6 +3349,12 @@ def main():
     p.add_argument("--series-url", help="series page for tvshow.nfo/poster/fanart "
                                         "(default: found from the episode URL)")
     meta_opts(p)
+    p = sub.add_parser("download-all", help="download URL (or URLs from stdin), then write its Kodi "
+                                            ".nfo and images")
+    p.add_argument("url", nargs="?")
+    p.add_argument("--series-url", help="series page for tvshow.nfo/poster/fanart "
+                                        "(default: found from the episode URL)")
+    dl_opts(p)
     p = sub.add_parser("download", help="download URL, or URLs read from stdin")
     p.add_argument("url", nargs="?")
     p.add_argument("-o", "--output", help="output .mkv (default: <title>.mkv)")
@@ -3361,6 +3374,7 @@ def main():
     a.output = getattr(a, "output", None)
     a.info_json = getattr(a, "info_json", None)
     a.state = State() if a.cmd in ("list-download", "list-download-metadata", "list-download-all",
+                                   "download-all",
                                    "list-title",
                                    "download", "download-metadata") else None
 
@@ -3408,6 +3422,13 @@ def main():
             return metadata_many([a.url], a)
         urls = [l.strip() for l in sys.stdin if l.strip() and not l.lstrip().startswith("#")]
         return metadata_many(urls, a)
+    if a.cmd == "download-all":
+        urls = [a.url] if a.url else [l.strip() for l in sys.stdin
+                                       if l.strip() and not l.lstrip().startswith("#")]
+        rc = download_many(urls, a)
+        print(f"=== metadata for {len(urls)} video(s)", file=sys.stderr)
+        a.force = False
+        return max(rc, metadata_many(urls, a))
     if a.cmd == "download":
         if a.url or a.info_json:
             try:
@@ -3427,7 +3448,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 38)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 39)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3456,6 +3477,9 @@ if __name__ == "__main__":
 #   failed. Must also work on Windows: call yt-dlp with --encoding utf-8 and
 #   read its output as UTF-8, set stdout/stderr errors="backslashreplace".
 #     download-metadata [URL]   (URLs from stdin without URL) and
+#     download-all [URL]        download (URL or URLs from stdin, same
+#                               options, no -o), then download-metadata for
+#                               all these URLs (existing .nfo are skipped).
 #     list-download-all INDEX_URL: list-download (same options), then
 #                               list-download-metadata for just the episodes
 #                               this run actually downloaded (with
