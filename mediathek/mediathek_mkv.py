@@ -2,6 +2,10 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 31
+#   - epdata-rename lists the files it keeps unchanged (with the reason)
+#     after its summary line instead of between the renames.
+#
 # Version 30
 #   - Series in epdata.xml (episode lists from Wikipedia, default
 #     /usr/local/claude/etc/epdata.xml, --epdata FILE, --no-epdata), e.g.
@@ -328,7 +332,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 30
+VERSION = 31
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2978,7 +2982,7 @@ def epdata_rename(a):
         for k, e in st.data["episodes"].items():
             if e.get("file"):
                 by_file[e["file"]] = e
-    plan, taken, n_skip = [], set(files), 0
+    plan, taken, kept = [], set(files), []
     for stem in stems:
         if re.match(r"F\d{4}", stem):
             continue
@@ -2995,21 +2999,24 @@ def epdata_rename(a):
             title = stem.replace(".", " - ").replace("_", " ")
         e, how = epdata_match(s, title, plot)
         if not e:
-            print(f"keep:   {stem}.mkv  ({how})", file=sys.stderr)
-            n_skip += 1
+            kept.append((stem + ".mkv", how))
             continue
         new = epdata_stem(e)
         moves = [(f, new + f[len(stem):]) for f in owner.get(stem, [])]
         clash = [t for _, t in moves if t in taken]
         if clash:
-            print(f"keep:   {stem}.mkv  ({clash[0]} exists)", file=sys.stderr)
-            n_skip += 1
+            kept.append((stem + ".mkv", f"{clash[0]} exists"))
             continue
         taken.update(t for _, t in moves)
         plan.append((stem, new, moves, root, e, how))
         print(f"rename: {stem}.mkv -> {new}.mkv" + (f"  ({how})" if how != "title" else ""))
+    def report(head):
+        print(head, file=sys.stderr)
+        for f, why in kept:
+            print(f"unchanged: {f}  ({why})", file=sys.stderr)
+
     if a.dry_run:
-        print(f"=== {len(plan)} to rename, {n_skip} kept (dry run, nothing changed)", file=sys.stderr)
+        report(f"=== {len(plan)} to rename, {len(kept)} kept (dry run, nothing changed)")
         return 0
     import collections
     studios = collections.Counter()
@@ -3035,7 +3042,7 @@ def epdata_rename(a):
         print("wrote: tvshow.nfo", file=sys.stderr)
     if st:
         st.save()
-    print(f"=== {len(plan)} renamed, {n_skip} kept", file=sys.stderr)
+    report(f"=== {len(plan)} renamed, {len(kept)} kept")
     return 0
 
 
@@ -3290,7 +3297,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 30)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 31)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -3634,7 +3641,8 @@ if __name__ == "__main__":
 #     directory not yet named F<digits>, match by its .nfo title and plot
 #     (else the file name), rename the MKV and all files starting with its
 #     name + "." or "-" (longest MKV name wins), keep files whose new name
-#     exists, rewrite the .nfo as episode (keeping all fields), update file/
+#     exists, rewrite the .nfo as episode (keeping all fields); after the
+#     summary line list every unchanged file with the reason; update file/
 #     nfo/is_episode in .mediathek_mkv.json and log "renamed", write a
 #     tvshow.nfo with title and the most common studio if missing.
 #
