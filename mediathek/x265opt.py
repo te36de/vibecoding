@@ -2,6 +2,22 @@
 # ============================================================================
 # x265opt.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 6
+#   - Command "encode INPUT": re-encode a whole file into MKV, the (first
+#     real) video track with --codec x265 (default) / x265-10 / x264 / av1,
+#     --preset and --crf (defaults: x265 fast with CRF 21 up to 1080p and
+#     27 above; x264 fast 19/24; AV1 preset 6, 30/35), the same encoder
+#     settings as the search (keyint 4 s, colour/HDR signalling, 10 bit
+#     rules), 50 fps -> 25 fps with framestep=2 unless --keep-fps. All
+#     other tracks (audio, subtitles, attachments, cover art, chapters,
+#     metadata) are copied unchanged; data tracks are dropped and mov_text
+#     subtitles become SRT (MKV cannot hold them). Output <input>.CODEC.mkv
+#     or -o, written as .part and renamed; --force to overwrite; --check
+#     runs compare on the result.
+#   - Help: x265opt.py -h lists all commands with their parameters
+#     (usage lines); COMMAND -h shows one command; "help" shows all.
+#     "search" may be given explicitly as the command name.
+#
 # Version 5
 #   - --codec x265-10: x265 in 10 bit (Main10) also for 8-bit sources, e.g.
 #     --codec x265,x265-10,av1 to compare 8-bit HEVC, 10-bit HEVC and AV1.
@@ -54,39 +70,20 @@
 #     continues where it stopped. Command selfupdate.
 # ============================================================================
 """
-x265opt.py - find the best x265 (or x264) settings for re-encoding a video.
+x265opt.py - find the best x265 / x264 / AV1 settings for re-encoding a video,
+evaluate a conversion with VMAF, and re-encode a file with chosen settings.
 
-For each preset (veryfast, faster, fast, medium, slow) and each codec
-(--codec x265, x265-10, x264, av1 or a list such as x264,x265,x265-10,av1
-for a comparison; x265-10 = x265 in 10 bit also for 8-bit sources, av1 =
-SVT-AV1 in 10 bit with numeric presets, --av1-presets) find the highest CRF
-whose result is still "indistinguishable" from the original by VMAF:
-mean >= 95 and 1% low (average of the worst 1% of frames) > 90.
+Commands (x265opt.py COMMAND -h for all options of one command):
+  [search]    find, per codec and preset, the highest CRF that stays
+              indistinguishable by VMAF (default command)
+  encode      re-encode a file into MKV: video with the chosen codec, all
+              other tracks copied unchanged
+  compare     VMAF of an existing conversion against its original
+  selfupdate  update this script from GitHub
+  help        the full help of all commands
 
-  segments  4 x 1 min at 20/40/60/80% of the runtime (avoids titles and
-            credits), copied from the original without re-encoding; they
-            are both the encode source and the VMAF reference
-  50 fps    re-encoded at 25 fps with framestep=2 (doubled 25p), VMAF
-            against the same kept frames; other rates are kept
-  search    binary search over integer CRF (16..34) for the first preset,
-            then stepping from the previous preset's result
-  VMAF      vmaf_v0.6.1, 4K model from 2560 px wide; every frame
-  size      re-encoded bytes vs. the original's bytes of the same segments
-  speed     content time / encode wall time (1 min encoded in 1 min = 1.0)
-
-Commands:
-  x265opt.py input.mkv [options]
-  x265opt.py compare ORIGINAL CONVERTED [options]
-                      only evaluate an existing conversion (no encoding):
-                      same segments, VMAF mean / 1% low and target check
-  x265opt.py selfupdate [--yes]
-
-Interrupted runs continue from the cache <input>.x265opt.json (x264, av1:
-<input>.x265opt.x264.json, .av1.json; --fresh ignores it). Full log of every trial:
-<input>.x265opt.log.
-
-Needs ffmpeg/ffprobe with libx265 (and/or libx264, libsvtav1) and libvmaf (looked for in
-/usr/local/ffmpeg/bin, then PATH); Python standard library only.
+Needs ffmpeg/ffprobe with libx265 (and/or libx264, libsvtav1) and libvmaf
+(looked for in /usr/local/ffmpeg/bin, then PATH); Python standard library only.
 """
 import argparse
 import json
@@ -99,7 +96,32 @@ import sys
 import tempfile
 import time
 
-VERSION = 5
+VERSION = 6
+
+DETAILS = """how the search works:
+  codecs    x265 (default), x265-10 (x265 in 10 bit also for 8-bit sources),
+            x264, av1 (SVT-AV1, software, always 10 bit, numeric presets);
+            a list such as x264,x265,x265-10,av1 compares them in one table
+  target    VMAF mean >= 95 and 1% low (average of the worst 1% of frames)
+            > 90: "indistinguishable"
+  segments  4 x 1 min at 20/40/60/80% of the runtime (avoids titles and
+            credits), copied from the original without re-encoding; they
+            are both the encode source and the VMAF reference
+  50 fps    re-encoded at 25 fps with framestep=2 (doubled 25p), VMAF
+            against the same kept frames; other rates are kept
+  search    binary search over integer CRF (x264/x265 16..34, AV1 20..50)
+            for the first preset, then stepping from the previous result
+  VMAF      vmaf_v0.6.1, 4K model from 2560 px wide; every frame; 10-bit
+            encodes of 8-bit sources compared in 10 bit
+  size      re-encoded bytes vs. the original's bytes of the same segments
+  speed     content time / encode wall time (1 min encoded in 1 min = 1.0)
+  cache     <input>.x265opt.json (other codecs: <input>.x265opt.CODEC.json),
+            an interrupted run continues (--fresh ignores it); full log of
+            every trial in <input>.x265opt.log"""
+
+# encode defaults: preset, CRF up to 1080p, CRF above 1080p
+ENC_DEFAULTS = {"x265": ("fast", 21, 27), "x265-10": ("fast", 21, 27),
+                "x264": ("fast", 19, 24), "av1": ("6", 30, 35)}
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/x265opt.py"
 CODECS = {"x265": "libx265", "x265-10": "libx265", "x264": "libx264", "av1": "libsvtav1"}
 PARAMS_OF = {"x265": "x265_params", "x265-10": "x265_params", "x264": "x264_params",
@@ -139,14 +161,14 @@ def exe(dirname, name):
     return None
 
 
-def find_tools(arg, codecs):
+def find_tools(arg, codecs, need_vmaf=True):
     global FF, FP
     d = arg or "/usr/local/ffmpeg/bin"
     FF = exe(d, "ffmpeg") or shutil.which("ffmpeg")
     FP = exe(d, "ffprobe") or shutil.which("ffprobe")
     if not FF or not FP:
         sys.exit("error: ffmpeg/ffprobe not found (looked in %s and PATH)" % d)
-    if " libvmaf " not in out([FF, "-hide_banner", "-filters"]):
+    if need_vmaf and " libvmaf " not in out([FF, "-hide_banner", "-filters"]):
         sys.exit(f"error: {FF} has no libvmaf filter (static builds from "
                  "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases have it; "
                  "Gentoo: USE=vmaf for media-video/ffmpeg)")
@@ -462,9 +484,7 @@ def first_video(path):
     return j, vs[0]
 
 
-def compare(argv):
-    global LOG
-    me = os.path.basename(sys.argv[0])
+def compare_parser(me):
     ap = argparse.ArgumentParser(
         prog=f"{me} compare", formatter_class=argparse.RawDescriptionHelpFormatter,
         description="VMAF evaluation of an existing conversion (made by any tool) against "
@@ -494,6 +514,13 @@ version {VERSION}""")
                         "original's (negative: earlier); default 0")
     ap.add_argument("--ffmpeg-dir", metavar="DIR",
                     help="ffmpeg/ffprobe from here (default /usr/local/ffmpeg/bin, then PATH)")
+    return ap
+
+
+def compare(argv):
+    global LOG
+    me = os.path.basename(sys.argv[0])
+    ap = compare_parser(me)
     a = ap.parse_args(argv)
     for f in (a.original, a.converted):
         if not os.path.isfile(f):
@@ -664,23 +691,15 @@ def selfupdate(assume_yes=False):
     return 0
 
 
-# ---------------------------------------------------------------- main
+# ---------------------------------------------------------------- command line
 
-def main():
-    global LOG
-    me = os.path.basename(sys.argv[0])
-    if len(sys.argv) > 1 and sys.argv[1] == "selfupdate" and not os.path.exists("selfupdate"):
-        sp = argparse.ArgumentParser(prog=f"{me} selfupdate",
-                                     description="update this script from GitHub")
-        sp.add_argument("--yes", "-y", action="store_true", help="replace without asking")
-        return selfupdate(sp.parse_args(sys.argv[2:]).yes)
-    if len(sys.argv) > 1 and sys.argv[1] == "compare" and not os.path.exists("compare"):
-        return compare(sys.argv[2:])
-
+def search_parser(me):
     RF = argparse.RawDescriptionHelpFormatter
     ap = argparse.ArgumentParser(
-        prog=me, formatter_class=RF,
-        description=__doc__.split("\n", 2)[2].split("Needs ffmpeg")[0].rstrip(),
+        prog=f"{me} [search]", formatter_class=RF,
+        description="Find, per codec and preset, the highest CRF whose re-encode is still "
+                    "indistinguishable\nfrom the original by VMAF (the default command: "
+                    "'search' may be omitted).\n\n" + DETAILS,
         epilog=f"""examples:
   {me} film.mkv                        all five presets, default target
   {me} film.mkv --presets medium,slow  only these
@@ -688,9 +707,7 @@ def main():
   {me} film.mkv --codec x265,av1 --presets fast,medium --av1-presets 8,6
                                        x265 against AV1 (SVT-AV1)
   {me} film.mkv --codec x265,x265-10   8-bit against 10-bit HEVC
-  {me} compare film.mkv conv.mkv       only evaluate a conversion made elsewhere
   {me} film.mkv --mean 93 --low 88     "good enough" instead of indistinguishable
-  {me} selfupdate                      update from GitHub
 
 version {VERSION}""")
     ap.add_argument("input", help="video file (mkv, mp4, ts, ...)")
@@ -734,7 +751,192 @@ version {VERSION}""")
     g.add_argument("--ffmpeg-dir", metavar="DIR",
                    help="ffmpeg/ffprobe from here (default /usr/local/ffmpeg/bin, then PATH)")
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    a = ap.parse_args()
+    return ap
+
+
+def encode_parser(me):
+    ap = argparse.ArgumentParser(
+        prog=f"{me} encode", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Re-encode a video file into MKV: the video track with the chosen codec, "
+                    "preset and CRF\n(the same encoder settings as the search), all other "
+                    "tracks copied unchanged.\n\ndefaults (preset, CRF up to 1080p / above):\n" +
+                    "\n".join(f"  {c:8s} {p:5s} {lo} / {hi}" for c, (p, lo, hi) in ENC_DEFAULTS.items()),
+        epilog=f"""examples:
+  {me} encode film.mkv                       x265 fast, CRF 21 (27 above 1080p)
+  {me} encode film.mkv --crf 23 --preset medium -o small.mkv
+  {me} encode film.mkv --codec av1 --preset 4 --crf 32 --check
+
+version {VERSION}""")
+    ap.add_argument("input", help="video file (mkv, mp4, ts, ...)")
+    g = ap.add_argument_group("video encoding")
+    g.add_argument("--codec", default="x265", choices=list(CODECS),
+                   help="x265 (default), x265-10, x264 or av1")
+    g.add_argument("--preset", metavar="P",
+                   help="encoder preset (x264/x265 names, AV1 0..13; default: see above)")
+    g.add_argument("--crf", type=float, metavar="N", help="CRF (default: see above)")
+    g.add_argument("--keep-fps", action="store_true",
+                   help="keep 50 fps (default: 50 fps is treated as doubled 25p, framestep=2)")
+    g.add_argument("--x265-params", default="", metavar="P", help="extra x265 parameters")
+    g.add_argument("--x264-params", default="", metavar="P", help="extra x264 parameters")
+    g.add_argument("--av1-params", default="", metavar="P",
+                   help="extra SVT-AV1 parameters (-svtav1-params)")
+    g = ap.add_argument_group("output")
+    g.add_argument("-o", "--output", metavar="FILE", help="output file (default <input>.CODEC.mkv)")
+    g.add_argument("--force", action="store_true", help="overwrite an existing output file")
+    g.add_argument("--check", action="store_true",
+                   help="afterwards run compare (VMAF) of the result against the input")
+    ap.add_argument("--ffmpeg-dir", metavar="DIR",
+                    help="ffmpeg/ffprobe from here (default /usr/local/ffmpeg/bin, then PATH)")
+    return ap
+
+
+def encode(argv):
+    global LOG
+    me = os.path.basename(sys.argv[0])
+    ap = encode_parser(me)
+    a = ap.parse_args(argv)
+    if not os.path.isfile(a.input):
+        sys.exit(f"error: {a.input}: no such file")
+    codec = a.codec
+    find_tools(a.ffmpeg_dir, [codec], need_vmaf=a.check)
+
+    j = probe(a.input)
+    vids = [x for x in j["streams"] if x["codec_type"] == "video"]
+    main_v = [x for x in vids if not x.get("disposition", {}).get("attached_pic")]
+    if not main_v:
+        sys.exit(f"error: {a.input} has no video track")
+    v = main_v[0]
+    k = vids.index(v)                       # position among video streams -> :v:K
+    dur = float(j["format"].get("duration") or 0)
+    fps = rate(v.get("avg_frame_rate") or "0") or rate(v.get("r_frame_rate") or "0")
+    is50 = abs(fps - 50) < 0.6 and not a.keep_fps
+    out_fps = fps / 2 if is50 else fps
+    ten = any(x in (v.get("pix_fmt") or "") for x in ("10", "12")) or codec in TEN_BIT
+    big = int(v.get("width") or 0) > 1920 or int(v.get("height") or 0) > 1088
+    dpreset, crf_lo, crf_hi = ENC_DEFAULTS[codec]
+    preset = a.preset or dpreset
+    crf = a.crf if a.crf is not None else (crf_hi if big else crf_lo)
+    if codec == "av1":
+        if not (preset.isdigit() and 0 <= int(preset) <= 13):
+            ap.error("--preset: SVT-AV1 presets are numbers 0..13")
+    elif preset not in ALL_PRESETS:
+        ap.error(f"--preset: unknown {codec} preset {preset!r}")
+
+    outp = a.output or os.path.splitext(a.input)[0] + f".{codec}.mkv"
+    if os.path.abspath(outp) == os.path.abspath(a.input):
+        sys.exit("error: output would overwrite the input")
+    if os.path.exists(outp) and not a.force:
+        sys.exit(f"error: {outp} exists (--force to overwrite)")
+    part = outp + ".part"
+
+    sv = f":v:{k}"
+    if codec == "av1":
+        vp = [f"-crf{sv}", f"{crf:g}", f"-g{sv}", str(4 * max(1, round(out_fps)))]
+        if a.av1_params:
+            vp += [f"-svtav1-params{sv}", a.av1_params]
+    elif codec == "x264":
+        vp = [f"-x264-params{sv}", x264_params(f"{crf:g}", out_fps, a.x264_params)]
+    else:
+        vp = [f"-x265-params{sv}", x265_params(v, f"{crf:g}", out_fps, a.x265_params)]
+    col = color_opts(v)
+    col = [x + sv if x.startswith("-") else x for x in col]
+    subs = [x for x in j["streams"] if x["codec_type"] == "subtitle"]
+    sconv = []
+    for n, x in enumerate(subs):
+        if x.get("codec_name") == "mov_text":
+            sconv += [f"-c:s:{n}", "srt"]
+    ndata = sum(1 for x in j["streams"] if x["codec_type"] == "data")
+
+    cmd = [FF, "-hide_banner", "-nostdin", "-v", "error", "-stats", "-y", "-i", a.input,
+           "-map", "0", "-map", "-0:d", "-c", "copy", *sconv,
+           f"-c:v{sv}", CODECS[codec], f"-preset{sv}", preset,
+           f"-pix_fmt{sv}", "yuv420p10le" if ten else "yuv420p",
+           *([f"-filter:v{sv}", "framestep=2"] if is50 else []),
+           *vp, *col, "-f", "matroska", part]
+
+    LOG = open(os.path.splitext(outp)[0] + ".x265opt.log", "a")
+    LOG.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} x265opt.py version {VERSION}: "
+              f"encode {' '.join(argv)}\n")
+    log(f"{os.path.basename(a.input)}: {v.get('codec_name')} {v.get('width')}x{v.get('height')} "
+        f"{v.get('pix_fmt')} {fps:.3f} fps, {dur / 60:.1f} min, {len(j['streams'])} tracks")
+    log(f"encode: {codec} ({CODECS[codec]}) preset {preset} CRF {crf:g}, "
+        f"{'10' if ten else '8'} bit, {out_fps:g} fps" + (" (framestep=2)" if is50 else "") +
+        "; other tracks copied" + (f"; {ndata} data track(s) dropped" if ndata else "") +
+        (f"; {len(sconv) // 2} mov_text subtitle(s) -> SRT" if sconv else ""))
+    log(f"output: {outp}")
+    LOG.write("command: " + " ".join(cmd) + "\n")
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, stderr=None)        # -stats progress goes to the terminal
+    except KeyboardInterrupt:
+        r = None
+    el = time.time() - t0
+    if r is None or r.returncode:
+        if os.path.exists(part):
+            os.remove(part)
+        sys.exit("\ninterrupted" if r is None else
+                 f"error: ffmpeg failed (exit {r.returncode}); command in "
+                 f"{os.path.splitext(outp)[0]}.x265opt.log")
+    os.replace(part, outp)
+    si, so = os.path.getsize(a.input), os.path.getsize(outp)
+    log(f"done in {hms(el)} (speed {dur / el:.2f}x): {so / 1e6:.0f} MB vs. {si / 1e6:.0f} MB = "
+        f"{100 * so / si:.1f}% (saved {100 - 100 * so / si:.1f}%), whole files")
+    if a.check:
+        LOG.close()
+        LOG = None
+        log("")
+        return compare([a.input, outp] + (["--ffmpeg-dir", a.ffmpeg_dir] if a.ffmpeg_dir else []))
+    return 0
+
+
+def selfupdate_parser(me):
+    sp = argparse.ArgumentParser(prog=f"{me} selfupdate",
+                                 description="update this script from GitHub (raw file of "
+                                             "the main branch), after showing the changes")
+    sp.add_argument("--yes", "-y", action="store_true", help="replace without asking")
+    return sp
+
+
+def overview(me, full=False):
+    parsers = [("search", search_parser(me)), ("encode", encode_parser(me)),
+               ("compare", compare_parser(me)), ("selfupdate", selfupdate_parser(me))]
+    print(__doc__.strip("\n"))
+    print("\nusage of the commands:")
+    for name, p in parsers:
+        u = p.format_usage().replace("usage: ", "", 1).rstrip()
+        print("\n  " + u.replace("\n", "\n  "))
+    print(f"\n{me} COMMAND -h shows the options of one command, {me} help all of them.")
+    print(f"version {VERSION}")
+    if full:
+        for name, p in parsers:
+            print("\n" + "=" * 78 + f"\n{name}\n" + "=" * 78)
+            print(p.format_help().rstrip())
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    global LOG
+    me = os.path.basename(sys.argv[0])
+    argv = sys.argv[1:]
+    cmd = argv[0] if argv else ""
+    if not argv or cmd in ("-h", "--help"):
+        overview(me)
+        return 0 if argv else 1
+    if cmd == "help" and not os.path.exists("help"):
+        overview(me, full=True)
+        return 0
+    if cmd == "selfupdate" and not os.path.exists("selfupdate"):
+        return selfupdate(selfupdate_parser(me).parse_args(argv[1:]).yes)
+    if cmd == "compare" and not os.path.exists("compare"):
+        return compare(argv[1:])
+    if cmd == "encode" and not os.path.exists("encode"):
+        return encode(argv[1:])
+    if cmd == "search" and not os.path.exists("search"):
+        argv = argv[1:]
+
+    ap = search_parser(me)
+    a = ap.parse_args(argv)
 
     a.codecs = [c.strip().lower() for c in a.codec.split(",") if c.strip()]
     if not a.codecs or [c for c in a.codecs if c not in CODECS]:
@@ -772,7 +974,7 @@ version {VERSION}""")
     base = os.path.splitext(a.input)[0]
     LOG = open(base + ".x265opt.log", "a")
     LOG.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} x265opt.py version {VERSION}: "
-              f"{' '.join(sys.argv[1:])}\n")
+              f"{' '.join(argv)}\n")
 
     job = Job(a, a.input, v, dur)
     log(f"{os.path.basename(a.input)}: {v.get('codec_name')} {v.get('width')}x{v.get('height')} "
@@ -830,7 +1032,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 5)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 6)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -908,6 +1110,24 @@ if __name__ == "__main__":
 #     bit_rate or mkvmerge BPS tag); warn if runtimes differ (> 2 s and
 #     1%) or the mean is < 60 (probably misaligned). Log to
 #     <converted>.x265opt.log.
+#   - Command "encode INPUT" (first parameter): re-encode the whole file
+#     into MKV with ffmpeg -map 0 -map -0:d -c copy, only the first real
+#     (non-cover-art) video track encoded via :v:K stream specifiers with
+#     --codec (x265 default, x265-10, x264, av1), --preset, --crf (defaults
+#     x265/x265-10 fast CRF 21 up to 1080p, 27 above; x264 fast 19/24; AV1
+#     6, 30/35) and the same encoder parameters, 10-bit rules and colour
+#     signalling as the search; 50 fps -> framestep=2 unless --keep-fps;
+#     mov_text subtitles -> srt; extra params as in the search. Output
+#     <input>.CODEC.mkv or -o, written to <output>.part and renamed,
+#     --force to overwrite, ffmpeg -stats progress on the terminal; print
+#     sizes and speed; --check runs compare on the result. Log to
+#     <output>.x265opt.log (including the ffmpeg command).
+#   - Help: x265opt.py without arguments or -h prints the module docstring
+#     (command list) and the argparse usage line of every command
+#     (search, encode, compare, selfupdate); COMMAND -h the full help of
+#     one; "help" all of them. The search is the default command, the
+#     word "search" may be given. Each command's parser is built by its
+#     own function. Search help explains the method (DETAILS text).
 #   - Help with grouped options and examples; --version.
 #   Add a changelog comment at the top (numeric versions, VERSION constant)
 #   and this prompt list at the end, and keep both updated with every new
