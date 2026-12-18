@@ -2,6 +2,13 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 58
+#   - list-* commands: an index URL that is a single video (ARD /video/...,
+#     ZDF /play|video/<section>/<parent>/<video>, ARTE /videos/<programme
+#     id>) is listed as just that video (e.g. a movie in 00from.txt);
+#     something that is no http(s) URL stops with an error naming it (was a
+#     Python traceback "unknown url type").
+#
 # Version 57
 #   - ARD collections containing another collection (teaser type
 #     "compilation", e.g. "Blohm und Eden | München" in "Polizeiruf
@@ -537,7 +544,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 57
+VERSION = 58
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1761,7 +1768,18 @@ def arte_play_urls(index_url, trailers=False):
     return urls
 
 
+def is_video_url(url):
+    """URL of a single video (not an index page)?"""
+    return bool(ARTE_PID_RE.search(url) or re.search(r"ardmediathek\.de/video/", url)
+                or DIRECT_RE.search(url))
+
+
 def index_play_urls(index_url, trailers=False, extras=False, variants=False):
+    if not re.match(r"https?://", index_url):
+        raise SystemExit(f"error: not an http(s) URL: {index_url!r}")
+    if is_video_url(index_url):             # a single video, e.g. a movie
+        print(f"single video: {index_url}", file=sys.stderr)
+        return [index_url]
     if ARTE_RC_RE.search(index_url):
         return arte_play_urls(index_url, trailers)
     if "ardmediathek.de/" in index_url:
@@ -4230,6 +4248,10 @@ def main():
     a = ap.parse_args()
     if hasattr(a, "index_url"):
         a.index_urls = list(dict.fromkeys(a.index_url)) or from_file_urls()
+        bad = [u for u in a.index_urls if not re.match(r"https?://", u)]
+        if bad:
+            sys.exit("error: not an http(s) URL" + ("" if a.index_url else f" in {FROM_FILE}")
+                     + ": " + ", ".join(repr(u) for u in bad))
         a.index_url = a.index_urls[0]       # series page for tvshow.nfo
     if getattr(a, "epdata", None):          # also for the ARD list rules
         globals()["EPDATA_FILE"] = a.epdata
@@ -4318,7 +4340,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 57)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 58)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4384,7 +4406,10 @@ if __name__ == "__main__":
 #                               each video id once ("=== N videos from K
 #                               index pages"); the state keeps each page's
 #                               list; the first page is the series page for
-#                               tvshow.nfo.
+#                               tvshow.nfo. A single video URL (ARD /video/,
+#                               ZDF /play|video/a/b/c, ARTE /videos/<pid>)
+#                               lists just itself; a non-http(s) entry stops
+#                               with an error naming it.
 #     ignore URL|NAME           URL (entry created if unknown) or file name
 #                               (.mkv/.nfo optional; matching file/nfo, else
 #                               base; several videos -> error asking for the
