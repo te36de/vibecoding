@@ -2,6 +2,13 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 56
+#   - ARD collections: the video id is taken from the teaser's link target
+#     (urlId/id), not the teaser id, which in some collections is
+#     "<collection id>:<number>" (yt-dlp: HTTP Error 400; e.g. "Polizeiruf
+#     110-Folgen mit Böwe und König"). Also lets the same video found on
+#     several index pages be listed once.
+#
 # Version 55
 #   - 00from.txt may hold several index pages of the series, one per line;
 #     list-* commands use all of them (also several URLs on the command
@@ -523,7 +530,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 55
+VERSION = 56
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1477,7 +1484,10 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
         if w.get("compilationType") == "itemsOfSeason" and not wvariant:
             n_seasons += 1
         for t in ts:
-            tid = t.get("id")
+            target = (t.get("links") or {}).get("target") or {}
+            # collections number their teasers ("<collection>:<n>"): the
+            # video's own id is the link target's
+            tid = target.get("urlId") or target.get("id") or t.get("id")
             if not tid or tid in seen:
                 continue
             seen.add(tid)
@@ -1503,7 +1513,6 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
             if (wvariant or ARD_VARIANT_TITLE_RE.search(title)) and not variants:
                 skipped["variant"] += 1
                 continue
-            target = (t.get("links") or {}).get("target") or {}
             chan = (target.get("partner") or "ard").lower()
             vshow = show or ard_slug((t.get("show") or {}).get("title") or "") or collection
             u = f"{ARD}/video/{vshow}/{ard_slug(title) or 'video'}/{chan}/{tid}"
@@ -4277,7 +4286,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 55)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 56)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4544,7 +4553,9 @@ if __name__ == "__main__":
 #   when a later command has none; not stored with --dry-run), title
 #   "English (Originalversion)"; --no-ov disables it; failures only warn. Must find all 1155 episodes of In aller Freundschaft.
 #   ARD collections /sammlung/<slug>/<id>: pages/ard/editorial/<id>?embedded=
-#   true, its widgets paged like above (the API gives 100 per page); show
+#   true, its widgets paged like above (the API gives 100 per page; video id
+#   = teaser links.target.urlId/id, as collection teaser ids can be
+#   "<collection id>:<n>", for series too); show
 #   slug from each teaser's show.title; ignore coreAssetType there (real
 #   episodes are typed as bonus content), skip only versions and trailers by
 #   title; no SxxEyy: keep ARD's order. Summary line: "<title>: N videos
