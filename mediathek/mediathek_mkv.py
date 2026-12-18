@@ -2,6 +2,13 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 57
+#   - ARD collections containing another collection (teaser type
+#     "compilation", e.g. "Blohm und Eden | München" in "Polizeiruf
+#     110-Folgen mit Eyckhoff | München"): its videos are listed instead of
+#     the link to it ("ard: + sub-collection <title> [n]"), which was taken
+#     for a video (yt-dlp: HTTP Error 404).
+#
 # Version 56
 #   - ARD collections: the video id is taken from the teaser's link target
 #     (urlId/id), not the teaser id, which in some collections is
@@ -530,7 +537,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 56
+VERSION = 57
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -1412,12 +1419,37 @@ def ard_grouping(gid):
 ARD_COLLECTION_RE = re.compile(r'/sammlung/([a-z0-9-]+)/([A-Za-z0-9_-]+)')
 
 
-def ard_collection(cid):
+def ard_collection(cid, kind="editorial", seen=None):
     """(editorial page JSON, [(widget, all its teasers)]) of an ARD collection
-    (/sammlung/<slug>/<id>); its widgets are paged (100 per page)"""
-    j = json.loads(http_get(f"{ARD_API}/pages/ard/editorial/{cid}?embedded=true"))
+    (/sammlung/<slug>/<id>); its widgets are paged (100 per page). Teasers
+    linking to another collection (type "compilation", e.g. "Blohm und Eden
+    | München" inside "Polizeiruf 110-Folgen mit Eyckhoff") are replaced by
+    that collection's widgets."""
+    seen = set() if seen is None else seen
+    seen.add(cid)
+    j = json.loads(http_get(f"{ARD_API}/pages/ard/{kind}/{cid}?embedded=true"))
     widgets = [w for w in j.get("widgets") or [] if w.get("teasers") is not None]
-    return j, [(w, ard_widget_teasers(w)) for w in widgets]
+    out = []
+    for w in widgets:
+        ts, subs = [], []
+        for t in ard_widget_teasers(w):
+            target = (t.get("links") or {}).get("target") or {}
+            m = re.search(r"/pages/ard/(compilation|editorial)/([^/?#]+)", target.get("href") or "")
+            if t.get("type") == "compilation" or m:
+                sid = m.group(2) if m else target.get("urlId") or target.get("id")
+                skind = m.group(1) if m else "compilation"
+                if sid and sid not in seen:
+                    try:
+                        sj, swl = ard_collection(sid, skind, seen)
+                        print(f"ard: + sub-collection {sj.get('title') or sid} "
+                              f"[{sum(len(x) for _, x in swl)}]", file=sys.stderr)
+                        subs += swl
+                    except Exception as e:
+                        print(f"warning: ARD sub-collection {sid}: {e}", file=sys.stderr)
+                continue
+            ts.append(t)
+        out += [(w, ts)] + subs
+    return j, out
 
 
 def ard_is_ov(widget_title, title):
@@ -4286,7 +4318,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 56)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 57)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4555,7 +4587,9 @@ if __name__ == "__main__":
 #   ARD collections /sammlung/<slug>/<id>: pages/ard/editorial/<id>?embedded=
 #   true, its widgets paged like above (the API gives 100 per page; video id
 #   = teaser links.target.urlId/id, as collection teaser ids can be
-#   "<collection id>:<n>", for series too); show
+#   "<collection id>:<n>", for series too; teasers of type "compilation"
+#   (target href .../pages/ard/compilation|editorial/<id>) are other
+#   collections: list their videos instead, recursively, each once); show
 #   slug from each teaser's show.title; ignore coreAssetType there (real
 #   episodes are typed as bonus content), skip only versions and trailers by
 #   title; no SxxEyy: keep ARD's order. Summary line: "<title>: N videos
