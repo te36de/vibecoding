@@ -2,6 +2,12 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 55
+#   - 00from.txt may hold several index pages of the series, one per line;
+#     list-* commands use all of them (also several URLs on the command
+#     line): each page is listed, the videos are combined, each video once.
+#     The first page is the series page for tvshow.nfo.
+#
 # Version 54
 #   - --ov-lang is remembered in .mediathek_mkv.json ("settings": {"ov_lang"})
 #     and used by later commands in that directory without --ov-lang; giving
@@ -517,7 +523,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 54
+VERSION = 55
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2005,19 +2011,43 @@ def list_validate(print_current=False):
 
 # ---------------------------------------------------------------- local state
 STATE_FILE = ".mediathek_mkv.json"
-FROM_FILE = "00from.txt"            # the series URL of this directory (list-* default)
+FROM_FILE = "00from.txt"            # the series URLs of this directory (list-* default)
 
 
-def from_file_url():
-    """first URL in 00from.txt of the current directory"""
+def from_file_urls():
+    """URLs in 00from.txt of the current directory: one index page of the
+    series per line (first word; empty lines and # comments ignored)"""
+    urls = []
     try:
         for line in Path(FROM_FILE).read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()
             if line and not line.startswith("#"):
-                return line.split()[0]
+                urls.append(line.split()[0])
     except OSError:
         pass
-    sys.exit(f"no URL given and no {FROM_FILE} with one in this directory")
+    if not urls:
+        sys.exit(f"no URL given and no {FROM_FILE} with one in this directory")
+    return list(dict.fromkeys(urls))
+
+
+def list_index_urls(a):
+    """play URLs of all index pages of a.index_urls, in their order, each
+    video once; the state remembers each index page's list"""
+    urls, seen = [], set()
+    for iu in a.index_urls:
+        if len(a.index_urls) > 1:
+            print(f"=== index {iu}", file=sys.stderr)
+        got = index_play_urls(iu, a.trailers, a.extras, a.variants)
+        if a.state and not getattr(a, "dry_run", False) and a.cmd != "list-title":
+            a.state.update_series(iu, got)
+            a.state.save()
+        for u in got:
+            if video_key(u) not in seen:
+                seen.add(video_key(u))
+                urls.append(u)
+    if len(a.index_urls) > 1:
+        print(f"=== {len(urls)} videos from {len(a.index_urls)} index pages", file=sys.stderr)
+    return urls
 
 
 def now_iso():
@@ -4070,8 +4100,9 @@ def main():
         p.add_argument("--dry-run", action="store_true", help="only print what would be done")
 
     def list_opts(p):
-        p.add_argument("index_url", nargs="?",
-                       help=f"series/collection page (default: the URL in {FROM_FILE})")
+        p.add_argument("index_url", nargs="*",
+                       help=f"series/collection page(s) of one series (default: the URLs "
+                            f"in {FROM_FILE}, one per line)")
         p.add_argument("--trailers", action="store_true", help="include trailers")
         p.add_argument("--extras", action="store_true",
                        help="ZDF series: also keep videos without episode number")
@@ -4156,8 +4187,9 @@ def main():
         ap.print_help()
         return 2
     a = ap.parse_args()
-    if hasattr(a, "index_url") and not a.index_url:
-        a.index_url = from_file_url()
+    if hasattr(a, "index_url"):
+        a.index_urls = list(dict.fromkeys(a.index_url)) or from_file_urls()
+        a.index_url = a.index_urls[0]       # series page for tvshow.nfo
     if getattr(a, "epdata", None):          # also for the ARD list rules
         globals()["EPDATA_FILE"] = a.epdata
     a.output = getattr(a, "output", None)
@@ -4179,7 +4211,7 @@ def main():
             a.ov_lang = settings.get("ov_lang") or "eng"
 
     if a.cmd == "list":
-        for u in index_play_urls(a.index_url, a.trailers, a.extras, a.variants):
+        for u in list_index_urls(a):
             print(u, flush=True)
         return 0
     if a.cmd == "list-validate":
@@ -4197,19 +4229,12 @@ def main():
     if a.cmd == "selfupdate":
         return selfupdate(a.yes)
     if a.cmd == "list-title":
-        return list_titles(not_ignored(index_play_urls(a.index_url, a.trailers, a.extras, a.variants),
-                                       a.state), a)
+        return list_titles(not_ignored(list_index_urls(a), a.state), a)
     if a.cmd == "list-download":
-        urls = index_play_urls(a.index_url, a.trailers, a.extras, a.variants)
-        if not a.dry_run:
-            a.state.update_series(a.index_url, urls)
-            a.state.save()
+        urls = list_index_urls(a)
         return download_many(urls, a)
     if a.cmd == "list-download-all":
-        urls = index_play_urls(a.index_url, a.trailers, a.extras, a.variants)
-        if not a.dry_run:
-            a.state.update_series(a.index_url, urls)
-            a.state.save()
+        urls = list_index_urls(a)
         a.new_downloads = []
         rc = download_many(urls, a)
         if not a.new_downloads:
@@ -4219,10 +4244,7 @@ def main():
         a.force = False
         return max(rc, metadata_many(a.new_downloads, a, series_url=a.index_url))
     if a.cmd == "list-download-metadata":
-        urls = index_play_urls(a.index_url, a.trailers, a.extras, a.variants)
-        if not a.dry_run:
-            a.state.update_series(a.index_url, urls)
-            a.state.save()
+        urls = list_index_urls(a)
         return metadata_many(urls, a, series_url=a.index_url)
     if a.cmd == "download-metadata":
         if a.url:
@@ -4255,7 +4277,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 54)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 55)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4313,8 +4335,15 @@ if __name__ == "__main__":
 #                               into .fixsubs.<name>; check the new
 #                               duration (<= video + 120 s), keep mode/owner, os.replace over
 #                               the original (atomic).
-#     list-* commands: INDEX_URL optional, default the first non-comment line
-#                               of 00from.txt in the current directory.
+#     list-* commands: INDEX_URL... optional (several pages of one series),
+#                               default all non-comment lines of 00from.txt
+#                               in the current directory (first word each).
+#                               Each page listed in turn ("=== index URL"
+#                               when several), videos combined in that order,
+#                               each video id once ("=== N videos from K
+#                               index pages"); the state keeps each page's
+#                               list; the first page is the series page for
+#                               tvshow.nfo.
 #     ignore URL|NAME           URL (entry created if unknown) or file name
 #                               (.mkv/.nfo optional; matching file/nfo, else
 #                               base; several videos -> error asking for the
