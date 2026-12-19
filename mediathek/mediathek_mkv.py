@@ -2,6 +2,16 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 60
+#   - .nfo files get when the video is available in the Mediathek:
+#     <mediathekfrom> (online since), <mediathekuntil> (online until) and,
+#     ARD only, <mediathekloginonlyuntil> (before that only for signed-in
+#     users). ARD: item API (earlier of mediaCollection meta
+#     broadcastedOnDateTime and broadcastedOn; availableTo; loginOnlyUntil);
+#     ZDF: page uploadDate/expires; ARTE: player config rights begin/end.
+#     Added to existing .nfo files (like <mediathekurl>) when the metadata
+#     commands pass them.
+#
 # Version 59
 #   - download FILE.nfo (also .nfo lines on stdin) downloads the video(s)
 #     of its <mediathekurl> (all of them for multi-episode .nfo files);
@@ -549,7 +559,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 59
+VERSION = 60
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2638,14 +2648,57 @@ def urls_from_nfo(path):
     return urls
 
 
+AVAIL_TAGS = ("mediathekfrom", "mediathekloginonlyuntil", "mediathekuntil")
+
+
+def availability(url):
+    """{"mediathekfrom": since when the video is online, "mediathekuntil":
+    until when, "mediathekloginonlyuntil": ARD only, before that only for
+    signed-in users} as ISO times, as far as the Mediathek says; {} if not"""
+    def iso(v):
+        return v.strip() if isinstance(v, str) and re.match(r"\d{4}-\d\d-\d\dT", v.strip()) else None
+    out = {}
+    try:
+        if "ardmediathek.de/" in url:
+            w = (json.loads(http_get(f"{ARD_API}/pages/ard/item/{video_key(url)}?embedded=true"))
+                 .get("widgets") or [{}])[0]
+            meta = ((w.get("mediaCollection") or {}).get("embedded") or {}).get("meta") or {}
+            starts = sorted(x for x in (iso(meta.get("broadcastedOnDateTime")), iso(w.get("broadcastedOn"))) if x)
+            out = {"mediathekfrom": starts[0] if starts else None,
+                   "mediathekloginonlyuntil": iso(w.get("loginOnlyUntil")),
+                   "mediathekuntil": iso(w.get("availableTo") or meta.get("availableToDateTime"))}
+        elif ARTE_PID_RE.search(url):
+            lm = re.search(r"arte\.tv/(\w\w)/", url)
+            rights = (json.loads(http_get(ARTE_CONFIG.format(
+                lang=lm.group(1) if lm else "de", pid=ARTE_PID_RE.search(url).group(1))))
+                ["data"]["attributes"].get("rights") or {})
+            out = {"mediathekfrom": iso(rights.get("begin")), "mediathekuntil": iso(rights.get("end"))}
+        elif "zdf.de/" in url:          # the page's schema.org VideoObject
+            h = re.sub(r'\\+"', '"', http_get(url))
+            f = re.search(r'"uploadDate"\s*:\s*"([^"]+)"', h) or re.search(r'"editorialDate"\s*:\s*"([^"]+)"', h)
+            u = re.search(r'"expires"\s*:\s*"([^"]+)"', h) or re.search(r'"endDate"\s*:\s*"([^"]+)"', h)
+            out = {"mediathekfrom": iso(f.group(1)) if f else None,
+                   "mediathekuntil": iso(u.group(1)) if u else None}
+    except Exception as e:
+        print(f"warning: no availability dates for {url}: {e}", file=sys.stderr)
+        return {}
+    return {k: v for k, v in out.items() if v}
+
+
 def nfo_add_url(nfo, url):
-    """add <mediathekurl> to an existing .nfo that has none (in place, the
-    rest of the file untouched); several root blocks: skipped"""
+    """add <mediathekurl> and the availability dates (availability()) to an
+    existing .nfo that lacks them (in place, the rest of the file
+    untouched); several root blocks: skipped"""
     try:
         text = Path(nfo).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
-    if "<mediathekurl>" in text:
+    add = {}
+    if "<mediathekurl>" not in text:
+        add["mediathekurl"] = url
+    if not any(f"<{t}>" in text for t in AVAIL_TAGS):
+        add.update(availability(url))
+    if not add:
         return False
     m = list(re.finditer(r"</(movie|episodedetails|tvshow)>", text))
     if len(m) != 1:
@@ -2653,9 +2706,10 @@ def nfo_add_url(nfo, url):
     from xml.sax.saxutils import escape
     head = text[:m[0].start()]
     indent = "  " if head.endswith("\n") or head.rstrip(" ").endswith("\n") else ""
-    new = head.rstrip(" ") + f"{indent}<mediathekurl>{escape(url)}</mediathekurl>\n" + text[m[0].start():]
+    lines = "".join(f"{indent}<{k}>{escape(v)}</{k}>\n" for k, v in add.items())
+    new = head.rstrip(" ") + lines + text[m[0].start():]
     Path(nfo).write_text(new, encoding="utf-8")
-    print(f"added: <mediathekurl> to {nfo}", file=sys.stderr)
+    print(f"added: {', '.join('<' + k + '>' for k in add)} to {nfo}", file=sys.stderr)
     return True
 
 
@@ -2715,6 +2769,8 @@ def write_metadata(url, a, dest_dir=Path(".")):
     sub_el(root, "studio", studio)
     sub_el(root, "uniqueid", info.get("id"), type=(studio or "mediathek").lower(), default="true")
     sub_el(root, "mediathekurl", url)
+    for k, v in availability(url).items():
+        sub_el(root, k, v)
     if epd:
         sub_el(root, "premiered", day)
         epdata_nfo(root, epd[0], epd[1])
@@ -4373,7 +4429,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 59)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 60)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4470,7 +4526,17 @@ if __name__ == "__main__":
 #                               existing .nfo of known URLs in place (before
 #                               the closing root tag, nothing else changed;
 #                               not for .nfo shared by several URLs or with
-#                               several root blocks).
+#                               several root blocks). Likewise availability
+#                               (ISO times as given; added when none of the
+#                               three tags is present): <mediathekfrom>,
+#                               <mediathekuntil>, ARD <mediathekloginonlyuntil>.
+#                               ARD pages/ard/item/<id>: widgets[0] earlier
+#                               of mediaCollection.embedded.meta.
+#                               broadcastedOnDateTime / broadcastedOn,
+#                               availableTo, loginOnlyUntil; ZDF video page:
+#                               "uploadDate" (else editorialDate), "expires"
+#                               (else endDate); ARTE player config
+#                               data.attributes.rights begin/end.
 #     download-all [URL]        download (URL or URLs from stdin, same
 #                               options, no -o), then download-metadata for
 #                               all these URLs (existing .nfo are skipped).
