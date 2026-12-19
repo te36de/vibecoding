@@ -2,6 +2,11 @@
 # ============================================================================
 # mediathek_mkv.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 59
+#   - download FILE.nfo (also .nfo lines on stdin) downloads the video(s)
+#     of its <mediathekurl> (all of them for multi-episode .nfo files);
+#     error if the .nfo has none.
+#
 # Version 58
 #   - list-* commands: an index URL that is a single video (ARD /video/...,
 #     ZDF /play|video/<section>/<parent>/<video>, ARTE /videos/<programme
@@ -544,7 +549,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 58
+VERSION = 59
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
 
 import argparse
@@ -2615,6 +2620,24 @@ def sub_el(parent, tag, text, **attrs):
         return e
 
 
+def urls_from_nfo(path):
+    """the <mediathekurl> values of a .nfo file (several for multi-episode
+    files); exits with an error if there is none"""
+    import html as htmlmod
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        sys.exit(f"error: {path}: {e}")
+    urls = list(dict.fromkeys(htmlmod.unescape(u).strip()
+                              for u in re.findall(r"<mediathekurl>\s*([^<]*?)\s*</mediathekurl>", text)))
+    urls = [u for u in urls if u]
+    if not urls:
+        sys.exit(f"error: {path} has no <mediathekurl> (older .nfo? run download-metadata "
+                 f"or list-download-metadata to add it)")
+    print(f"{path}: {' '.join(urls)}", file=sys.stderr)
+    return urls
+
+
 def nfo_add_url(nfo, url):
     """add <mediathekurl> to an existing .nfo that has none (in place, the
     rest of the file untouched); several root blocks: skipped"""
@@ -4230,8 +4253,9 @@ def main():
     p.add_argument("--series-url", help="series page for tvshow.nfo/poster/fanart "
                                         "(default: found from the episode URL)")
     dl_opts(p)
-    p = sub.add_parser("download", help="download URL, or URLs read from stdin")
-    p.add_argument("url", nargs="?")
+    p = sub.add_parser("download", help="download URL (or a .nfo's <mediathekurl>), "
+                                        "or URLs / .nfo files read from stdin")
+    p.add_argument("url", nargs="?", help="Mediathek URL, or a .nfo file with <mediathekurl>")
     p.add_argument("-o", "--output", help="output .mkv (default: <title>.mkv)")
     p.add_argument("--info-json", help="use an existing 'yt-dlp -J' output instead of URL")
     dl_opts(p)
@@ -4322,6 +4346,14 @@ def main():
         a.force = False
         return max(rc, metadata_many(urls, a))
     if a.cmd == "download":
+        if a.url and a.url.lower().endswith(".nfo"):
+            nfo_urls = urls_from_nfo(a.url)
+            if len(nfo_urls) == 1:
+                a.url = nfo_urls[0]
+            else:                       # several episodes in one .nfo
+                if a.output:
+                    ap.error("-o needs a single URL")
+                return download_many(nfo_urls, a)
         if a.url or a.info_json:
             try:
                 return download_one(a.url, a)
@@ -4331,6 +4363,7 @@ def main():
         if a.output:
             ap.error("-o needs a single URL")
         urls = [l.strip() for l in sys.stdin if l.strip() and not l.lstrip().startswith("#")]
+        urls = [u for x in urls for u in (urls_from_nfo(x) if x.lower().endswith(".nfo") else [x])]
         return download_many(urls, a)
     ap.print_help()
     return 2
@@ -4340,7 +4373,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 58)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 59)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4364,7 +4397,9 @@ if __name__ == "__main__":
 #                               --info-json)
 #     list-validate             run "list" on stored test pages, compare
 #     download [URL]            download URL, without URL read URLs line by
-#                               line from stdin (skip blank and # lines)
+#                               line from stdin (skip blank and # lines);
+#                               URL or a stdin line may be a .nfo file: use
+#                               its <mediathekurl> value(s) (error if none)
 #   Multi-downloads continue after failures, print a summary, exit 1 if any
 #   failed. Must also work on Windows: call yt-dlp with --encoding utf-8 and
 #   read its output as UTF-8, set stdout/stderr errors="backslashreplace".
