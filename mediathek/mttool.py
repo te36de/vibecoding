@@ -2,6 +2,11 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 68
+#   - File name arguments (download*, ignore) also match videos not yet
+#     downloaded, by the name they would get (as info lists them, from the
+#     stored .nfo data).
+#
 # Version 67
 #   - download, download-metadata, download-all: an argument (or stdin line)
 #     not starting with http(s):// is a file name (.mkv/.nfo or without
@@ -616,7 +621,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 67
+VERSION = 68
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -4273,16 +4278,27 @@ def not_ignored(urls, st):
     return [u for u in urls if not (st.ep(u) or {}).get("ignored")]
 
 
-def find_by_name(st, target):
+def find_by_name(st, target, a=None):
     """state entries [(key, entry)] of a file name (with or without .mkv /
-    .nfo / directory; also the name shared by several .id<id> videos)"""
+    .nfo / directory; also the name shared by several .id<id> videos, and
+    the name a not yet downloaded video would get, as info shows it)"""
     name = re.sub(r"\.(mkv|nfo)$", "", Path(target).name)
-    eps = st.data["episodes"].items() if st else []
+    eps = list(st.data["episodes"].items()) if st else []
     hits = [(k, e) for k, e in eps if e.get("file") == name + ".mkv" or e.get("nfo") == name + ".nfo"]
-    return hits or [(k, e) for k, e in eps if e.get("base") == name]
+    hits = hits or [(k, e) for k, e in eps if e.get("base") == name]
+    if not hits:
+        for k, e in eps:
+            if e.get("file") or not e.get("meta"):
+                continue
+            try:
+                if output_stem(e["meta"], e.get("url") or "", a=a, notes=[])[0] == name:
+                    hits.append((k, e))
+            except Exception:
+                pass
+    return hits
 
 
-def resolve_targets(items, st):
+def resolve_targets(items, st, a=None):
     """URLs for download arguments: URLs as they are; anything else is a file
     name, looked up in the state file, else (.nfo, or NAME.nfo next to it)
     the <mediathekurl> of that .nfo. Unknown names: error message, skipped"""
@@ -4291,7 +4307,7 @@ def resolve_targets(items, st):
         if re.match(r"https?://", x):
             urls.append(x)
             continue
-        hits = find_by_name(st, x)
+        hits = find_by_name(st, x, a)
         if hits:
             if len(hits) > 1:
                 print(f"note: {x} is the name of {len(hits)} videos: using all of them", file=sys.stderr)
@@ -4326,7 +4342,7 @@ def ignore(a):
         hits = [(k, e)]
     else:
         name = re.sub(r"\.(mkv|nfo)$", "", target)
-        hits = find_by_name(st, target)
+        hits = find_by_name(st, target, a)
         if not hits:
             sys.exit(f"{name}: no video of that name in {STATE_FILE}")
         if len(hits) > 1:
@@ -4832,7 +4848,7 @@ def main():
     def args_or_stdin():
         items = [a.url] if a.url else [l.strip() for l in sys.stdin
                                        if l.strip() and not l.lstrip().startswith("#")]
-        return resolve_targets(items, a.state or State())
+        return resolve_targets(items, a.state or State(), a)
     if a.cmd == "download-metadata":
         return metadata_many(args_or_stdin(), a)
     if a.cmd == "download-all":
@@ -4843,7 +4859,7 @@ def main():
         return max(rc, metadata_many(urls, a))
     if a.cmd == "download":
         if a.url and not re.match(r"https?://", a.url):
-            nfo_urls = resolve_targets([a.url], a.state or State())
+            nfo_urls = resolve_targets([a.url], a.state or State(), a)
             if len(nfo_urls) == 1:
                 a.url = nfo_urls[0]
             else:                       # several episodes in one .nfo
@@ -4867,7 +4883,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 67)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 68)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4923,7 +4939,8 @@ if __name__ == "__main__":
 #                               extension; also for download-metadata and
 #                               download-all): URL(s) from the state file
 #                               (file/nfo name, else .id base name: all of
-#                               them, with a note), else <mediathekurl> of
+#                               them, with a note, else the name a not yet
+#                               downloaded entry with "meta" would get), else <mediathekurl> of
 #                               that .nfo / NAME.nfo; else "error: NAME:
 #                               neither a URL nor a file name known …",
 #                               skipped (exit 1 if nothing is left)
