@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 # ============================================================================
-# mediathek_mkv.py -- CHANGELOG
+# mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 61
+#   - renamed from mediathek_mkv.py to mttool.py (GitHub path
+#     mediathek/mttool.py, selfupdate fetches that). The state file keeps its
+#     name .mediathek_mkv.json so existing directories keep working.
+#
 # Version 60
 #   - .nfo files get when the video is available in the Mediathek:
 #     <mediathekfrom> (online since), <mediathekuntil> (online until) and,
@@ -509,46 +514,46 @@
       ASS (colours kept when an EBU-TT/TTML source exists) + SRT
 
 Usage:
-  mediathek_mkv.py list INDEX_URL [--trailers] [--extras] [--variants]
+  mttool.py list INDEX_URL [--trailers] [--extras] [--variants]
                                                   print the play URLs of all videos
                                                   linked from a ZDF collection/series page,
                                                   an ARD series page or an ARTE collection
                                                   (RC-...) (all seasons, sorted SxxEyy)
-  mediathek_mkv.py list-title INDEX_URL [--url] [...]
+  mttool.py list-title INDEX_URL [--url] [...]
                                                   print the file names list-download
                                                   would create (no download); --url: with
                                                   the video URL after a tab
-  mediathek_mkv.py list-download INDEX_URL [opts] download all of them
-  mediathek_mkv.py list-validate [--print-current]
+  mttool.py list-download INDEX_URL [opts] download all of them
+  mttool.py list-validate [--print-current]
                                                   run "list" on the built-in test pages
                                                   and compare with stored results
-  mediathek_mkv.py list-download-metadata INDEX_URL [--force] [--dry-run] [--quiet-skip]
-  mediathek_mkv.py list-download-all INDEX_URL [opts]
+  mttool.py list-download-metadata INDEX_URL [--force] [--dry-run] [--quiet-skip]
+  mttool.py list-download-all INDEX_URL [opts]
                                                   list-download, then metadata for the
                                                   episodes it downloaded
-  mediathek_mkv.py download-metadata [URL] [--force] [--dry-run]
+  mttool.py download-metadata [URL] [--force] [--dry-run]
                                                   write Kodi .nfo + image files next to
                                                   where the MKV is/will be (no video)
-  mediathek_mkv.py mtvdl-convert FILE.mp4 ... [--dry-run]
+  mttool.py mtvdl-convert FILE.mp4 ... [--dry-run]
                                                   mtv_dl download (+ same-named .srt, .nfo)
                                                   -> .out/Series.SxxEyy.mkv + Kodi .nfo
-  mediathek_mkv.py epdata-rename [--dry-run] [--series NAME]
+  mttool.py epdata-rename [--dry-run] [--series NAME]
                                                   rename downloads in this directory to
                                                   F<nr>.<title>.<SssEee> from epdata.xml
-  find DIR -name '*.mkv' | mediathek_mkv.py fix-subs [--dry-run]
+  find DIR -name '*.mkv' | mttool.py fix-subs [--dry-run]
                                                   subtitles that start hours after the
                                                   video (broadcast time code) moved back;
                                                   prints OK / NEEDFIX / FIXED <file>
-  mediathek_mkv.py ignore URL|NAME                never download this video again, skip it
+  mttool.py ignore URL|NAME                never download this video again, skip it
                                                   silently; asks whether to delete its files
-  mediathek_mkv.py purge NAME [--dry-run] [--yes] delete all files of download NAME (incl.
+  mttool.py purge NAME [--dry-run] [--yes] delete all files of download NAME (incl.
                                                   .id/.dup variants, .nfo, images), forget
                                                   it in .mediathek_mkv.json (log kept)
-  mediathek_mkv.py selfupdate [--yes]             compare with the version on GitHub,
+  mttool.py selfupdate [--yes]             compare with the version on GitHub,
                                                   offer to replace this file if newer
-  mediathek_mkv.py download [URL] [opts]          download one URL; without URL read
+  mttool.py download [URL] [opts]          download one URL; without URL read
                                                   URLs line by line from stdin
-  mediathek_mkv.py download-all [URL] [opts]      download, then write the Kodi .nfo +
+  mttool.py download-all [URL] [opts]      download, then write the Kodi .nfo +
                                                   images for each URL (if missing)
   opts: [-o OUT.mkv] [--info-json INFO.json] [--prefer-codec hevc] [--max-height N]
         [--keep] [--dry-run] [--quiet-skip] [--epdata FILE] [--no-epdata]
@@ -559,8 +564,8 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 60
-UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mediathek_mkv.py"
+VERSION = 61
+UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
 import json
@@ -3148,7 +3153,7 @@ def download_one(url, a):
     dest_dir = Path(a.output).parent if a.output else Path(".")
     tmp_root = dest_dir / ".tmp"
     tmp_root.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="mediathek_mkv_", dir=tmp_root))
+    work = Path(tempfile.mkdtemp(prefix="mttool_", dir=tmp_root))
     try:
         info_path = work / "info.json"
         if a.info_json:
@@ -4429,7 +4434,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 60)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 61)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4438,7 +4443,8 @@ if __name__ == "__main__":
 #      do not just append a history of fixes).
 #
 # Prompt 1:
-#   Write a Python 3 program "mediathek_mkv.py" using only the standard
+#   Write a Python 3 program "mttool.py" (formerly mediathek_mkv.py; the
+#   state file keeps the old name .mediathek_mkv.json) using only the standard
 #   library plus the command line tools yt-dlp and ffmpeg (no other packages).
 #   First CLI argument is a command; no argument prints the usage:
 #     list INDEX_URL            print play URLs found on a ZDF index page
@@ -4652,7 +4658,7 @@ if __name__ == "__main__":
 #                               Skip existing .mkv; never touch
 #                               sources; write via a temp name; --dry-run.
 #     selfupdate [--yes]        fetch https://raw.githubusercontent.com/te36de/
-#                               vibecoding/main/mediathek/mediathek_mkv.py,
+#                               vibecoding/main/mediathek/mttool.py,
 #                               compare its VERSION with the running one,
 #                               print "ok" if not newer; else print the
 #                               changelog entries of the newer versions, check
