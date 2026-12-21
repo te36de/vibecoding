@@ -548,7 +548,7 @@ Usage:
                                                   silently; asks whether to delete its files
   mttool.py purge NAME [--dry-run] [--yes] delete all files of download NAME (incl.
                                                   .id/.dup variants, .nfo, images), forget
-                                                  it in .mediathek_mkv.json (log kept)
+                                                  it in .mttool.json (log kept)
   mttool.py selfupdate [--yes]             compare with the version on GitHub,
                                                   offer to replace this file if newer
   mttool.py download [URL] [opts]          download one URL; without URL read
@@ -1810,7 +1810,7 @@ def index_play_urls(index_url, trailers=False, extras=False, variants=False):
 # ---------------------------------------------------------------- list-validate
 # Expected "list" results (order does not matter, compared by video ID).
 # Regenerate an entry with
-#   mediathek_mkv.py list-validate --print-current
+#   mttool.py list-validate --print-current
 VALIDATE = {
     # long-running series: number = minimum count of episodes
     # (the short show URL is resolved via its "Zu den Staffeln" series link)
@@ -2089,7 +2089,20 @@ def list_validate(print_current=False):
 
 
 # ---------------------------------------------------------------- local state
-STATE_FILE = ".mediathek_mkv.json"
+STATE_FILE = ".mttool.json"
+OLD_STATE_FILES = (".mediathek_mkv.json",)    # renamed to STATE_FILE when found
+
+
+def migrate_state_file():
+    """rename the state file of the old script name in the current directory"""
+    for old in OLD_STATE_FILES:
+        if not Path(old).exists():
+            continue
+        if Path(STATE_FILE).exists():
+            print(f"warning: both {old} and {STATE_FILE} exist; using {STATE_FILE}", file=sys.stderr)
+        else:
+            os.replace(old, STATE_FILE)
+            print(f"renamed: {old} -> {STATE_FILE}", file=sys.stderr)
 FROM_FILE = "00from.txt"            # the series URLs of this directory (list-* default)
 
 
@@ -2135,7 +2148,7 @@ def now_iso():
 
 
 class State:
-    """.mediathek_mkv.json in the current directory:
+    """.mttool.json (formerly .mediathek_mkv.json) in the current directory:
     series   {index URL: {"episodes": [video keys], "updated": time}}
     episodes {video key: {"url", "file" (MKV name), "nfo", "is_episode",
                           "downloaded" (time), "metadata" (time)}}
@@ -2242,7 +2255,7 @@ def list_titles(urls, a=None):
 
     def one(url):
         e = st.ep(url) if st and not getattr(a, "refresh", False) else None
-        if e and e.get("file"):                 # known from .mediathek_mkv.json
+        if e and e.get("file"):                 # known from .mttool.json
             return e["file"], (None if Path(e["file"]).exists() else
                                "seemingly deleted" if e.get("downloaded") else None)
         r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
@@ -2960,7 +2973,7 @@ def metadata_many(urls, a, series_url=None):
                    and e.get("nfo") and not Path(e["nfo"]).exists()
                    and Path(e["file"]).stem != Path(e["nfo"]).stem)):
             e = None
-        if e and e.get("nfo"):                  # known from .mediathek_mkv.json: no yt-dlp
+        if e and e.get("nfo"):                  # known from .mttool.json: no yt-dlp
             if Path(e["nfo"]).exists() and (not e.get("is_episode") or Path("tvshow.nfo").exists()):
                 if not a.dry_run and e["nfo"] not in shared_nfos:
                     nfo_add_url(Path(e["nfo"]), url)
@@ -3676,7 +3689,7 @@ def epdata_rename(a):
     """rename downloads in the current directory (MKV and everything sharing
     its name: .nfo, -thumb.jpg, -poster ...) to the epdata.xml naming, using
     the title and plot of their .nfo (else the file name); .nfo files become
-    Kodi episodes; .mediathek_mkv.json follows"""
+    Kodi episodes; .mttool.json follows"""
     s = epdata_series([getattr(a, "series", None), current_dir_name()], a.epdata)
     if not s:
         sys.exit(f"no epdata.xml series for {getattr(a, 'series', None) or current_dir_name()!r} "
@@ -3764,7 +3777,7 @@ def epdata_rename(a):
 
 
 def repair_state(st, dry_run=False):
-    """entries of .mediathek_mkv.json whose file is gone but was renamed
+    """entries of .mttool.json whose file is gone but was renamed
     (log "renamed" old -> file, followed in chains) get the current name;
     versions up to 36 updated only one of several URLs sharing a file"""
     moved = {}
@@ -3972,7 +3985,7 @@ def ignore(a):
 
 def purge(a):
     """delete all files of the download NAME (also its .id<id> and .dup
-    variants: .mkv, .nfo, -thumb ...) and forget them in .mediathek_mkv.json
+    variants: .mkv, .nfo, -thumb ...) and forget them in .mttool.json
     (log kept), so the next list-download(-all) gets them fresh"""
     name = re.sub(r"\.(mkv|nfo)$", "", a.name)
     names = [p.name for p in Path(".").iterdir() if p.is_file() and not p.name.startswith(".")]
@@ -4172,7 +4185,7 @@ def download_many(urls, a):
         e = st.ep(url) if st and not getattr(a, "refresh", False) and not a.output else None
         if e and (e.get("file") in shared or plain_leftover(e)):   # same name: sort out
             e = None
-        if e and e.get("file"):                 # known from .mediathek_mkv.json: no yt-dlp
+        if e and e.get("file"):                 # known from .mttool.json: no yt-dlp
             if Path(e["file"]).exists():
                 print(f"skip: {e['file']} already exists", file=sys.stderr)
                 ok += 1
@@ -4331,6 +4344,8 @@ def main():
         ap.print_help()
         return 2
     a = ap.parse_args()
+    if a.cmd and a.cmd not in ("selfupdate", "list-validate"):
+        migrate_state_file()
     if hasattr(a, "index_url"):
         a.index_urls = list(dict.fromkeys(a.index_url)) or from_file_urls()
         bad = [u for u in a.index_urls if not re.match(r"https?://", u)]
@@ -4443,8 +4458,9 @@ if __name__ == "__main__":
 #      do not just append a history of fixes).
 #
 # Prompt 1:
-#   Write a Python 3 program "mttool.py" (formerly mediathek_mkv.py; the
-#   state file keeps the old name .mediathek_mkv.json) using only the standard
+#   Write a Python 3 program "mttool.py" (formerly mediathek_mkv.py; a
+#   state file .mediathek_mkv.json found in the current directory is renamed
+#   to .mttool.json, warning if both exist) using only the standard
 #   library plus the command line tools yt-dlp and ffmpeg (no other packages).
 #   First CLI argument is a command; no argument prints the usage:
 #     list INDEX_URL            print the play URLs of an ARD/ZDF/ARTE index page
@@ -4836,7 +4852,7 @@ if __name__ == "__main__":
 #   -o OUT.mkv sets the name explicitly (single download only).
 #
 # Prompt 6b (local state):
-#   Keep .mediathek_mkv.json (JSON, current directory, written atomically
+#   Keep .mttool.json (JSON, current directory, written atomically
 #   via temp file + rename, saved after each episode; an unreadable file is
 #   kept as .bad and a new one started): "series" {index URL: {"episodes":
 #   [video keys], "updated"}}, "episodes" {video key: {"url", "file" (MKV
@@ -4903,12 +4919,12 @@ if __name__ == "__main__":
 #     entries whose file is gone but appears as "old" in a "renamed" log
 #     event (follow chains, only if the new file exists); after the
 #     summary line list every unchanged file with the reason; update file/
-#     nfo/is_episode in .mediathek_mkv.json and log "renamed", write a
+#     nfo/is_episode in .mttool.json and log "renamed", write a
 #     tvshow.nfo with title and the most common studio if missing.
 #
 # Prompt 6d (same name, several videos):
 #   Record yt-dlp's "id" and the computed name without .mkv ("base") per URL
-#   in .mediathek_mkv.json (download and metadata). If other URLs have the
+#   in .mttool.json (download and metadata). If other URLs have the
 #   same base (or point to <base>.mkv / <base>.id*): name every one of them
 #   <base>.id<id> (id: non-word characters -> _), for .mkv, .nfo, -thumb ...
 #   alike. Files already named <base>.* (not .id*, not belonging to a longer
