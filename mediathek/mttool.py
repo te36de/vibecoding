@@ -2,6 +2,28 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 62
+#   - State file renamed to .mttool.json; an old .mediathek_mkv.json in the
+#     current directory is renamed when found (warning if both exist).
+#   - The state file keeps all .nfo data of each video ("meta": the yt-dlp
+#     fields, "avail": availability dates), stored by info, downloads and
+#     the metadata commands; .nfo files are written from it (only images and
+#     the series page are fetched; --refresh/--force ask yt-dlp again);
+#     list-title uses it instead of yt-dlp.
+#   - Episode status new/current/expired: never seen videos are "new";
+#     only "info --update" makes them "current"; a video no longer listed
+#     on any index page becomes "expired" if its end date has passed, else
+#     yt-dlp is asked (still there: stays, re-checked on later listings;
+#     gone: expired) with a diagnostic line.
+#   - New command info (uses 00from.txt only): creates the state file with
+#     all .nfo data if missing; --refresh lists the pages again and fetches
+#     data of new videos only; --update moves new -> current. Prints the
+#     stored listing summaries, counts (new/current/expired, ignored,
+#     numbered, downloaded), then the new episodes, those expiring within
+#     48 hours, expired but downloaded ones ([mkv:… nfo:… images:N]) and
+#     untracked .mkv files.
+#   - Help texts name ARD/ZDF/ARTE instead of only ZDF.
+#
 # Version 61
 #   - renamed from mediathek_mkv.py to mttool.py (GitHub path
 #     mediathek/mttool.py, selfupdate fetches that). The state file keeps its
@@ -564,7 +586,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 61
+VERSION = 62
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1807,6 +1829,138 @@ def index_play_urls(index_url, trailers=False, extras=False, variants=False):
     return zdf_play_urls(index_url, trailers, extras)
 
 
+# ---------------------------------------------------------------- info
+def info_name(e, a=None):
+    """display name of a state entry: its file, else the name it would get"""
+    if e.get("file"):
+        return Path(e["file"]).stem
+    m = e.get("meta")
+    if m:
+        try:
+            return output_stem(m, e.get("url") or "", a=a, notes=[])[0]
+        except Exception:
+            return m.get("title") or e.get("url")
+    return e.get("url") or "?"
+
+
+def info_flags(e):
+    """[mkv:downloaded nfo:written images:N] of a state entry"""
+    f = e.get("file")
+    stem = Path(f).stem if f else None
+    mkv = "downloaded" if f and Path(f).exists() else "-"
+    nfo = "written" if e.get("nfo") and Path(e["nfo"]).exists() else "-"
+    imgs = [p for p in Path(".").glob(glob_escape(stem) + "-*") if p.suffix.lower() in
+            (".jpg", ".jpeg", ".png", ".webp")] if stem else []
+    return f"[mkv:{mkv} nfo:{nfo} images:{len(imgs) or '-'}]"
+
+
+def glob_escape(s):
+    return re.sub(r"([*?\[])", r"[\1]", s)
+
+
+def info_cmd(a):
+    """status of this directory's series (00from.txt) from the state file;
+    creates it (listing + all .nfo data) if missing; --refresh lists the
+    index pages again and fetches data of new episodes; --update moves
+    "new" episodes to "current" """
+    from concurrent.futures import ThreadPoolExecutor
+    st = a.state
+    created = not Path(STATE_FILE).exists()
+    if created or a.refresh:
+        print(("creating " if created else "refreshing ") + STATE_FILE, file=sys.stderr)
+        urls = list_index_urls(a)
+        listed = [u for u in not_ignored(urls, st)]
+        todo = [u for u in listed if not (st.ep(u) or {}).get("meta") or "avail" not in (st.ep(u) or {})]
+    else:
+        listed, todo = [], []
+    # older state files: entries of listed episodes without stored .nfo data
+    if not created and not a.refresh:
+        keys = set()
+        for v in st.data["series"].values():
+            keys |= set(v.get("episodes") or [])
+        todo = [e["url"] for k, e in st.data["episodes"].items()
+                if k in keys and e.get("url") and not e.get("ignored")
+                and e.get("status") != "expired" and (not e.get("meta") or "avail" not in e)]
+    if todo:
+        print(f"fetching .nfo data of {len(todo)} videos (yt-dlp, 4 in parallel)", file=sys.stderr)
+
+        def one(u):
+            try:
+                e = st.ep(u) or {}
+                m = None if e.get("meta") else ytdlp_meta(u)
+                av = None if "avail" in e else availability(u)
+                return u, m, av, None
+            except Exception as ex:
+                return u, None, None, ex
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for n, (u, m, av, err) in enumerate(ex.map(one, todo), 1):
+                if err:
+                    print(f"warning: {u}: {err}", file=sys.stderr)
+                    continue
+                if m:
+                    store_meta(st, u, m)
+                if av is not None:
+                    st.set_ep(u, avail=av)
+                if n % 20 == 0:
+                    st.save()
+                    print(f"  {n}/{len(todo)}", file=sys.stderr)
+    if a.update:
+        moved = 0
+        for e in st.data["episodes"].values():
+            if e.get("status") == "new":
+                e["status"] = "current"
+                moved += 1
+        if moved:
+            st.log("update", moved=moved)
+            print(f"--update: {moved} new episodes are now current", file=sys.stderr)
+    st.save()
+    info_print(st, a)
+    return 0
+
+
+def info_print(st, a):
+    eps = st.data["episodes"]
+    listed = set()
+    for v in st.data["series"].values():
+        listed |= set(v.get("episodes") or [])
+    for iu, v in st.data["series"].items():
+        print(f"{v.get('summary') or iu}  (listed {str(v.get('updated') or '?')[:16]})")
+    act = {k: e for k, e in eps.items() if not e.get("ignored")}
+    stat = {s: [k for k, e in act.items() if (e.get("status") or "current") == s]
+            for s in ("new", "current", "expired")}
+    numbered = sum(1 for e in act.values() if (e.get("meta") or {}).get("episode_number") is not None)
+    down = sum(1 for e in act.values() if e.get("file") and Path(e["file"]).exists())
+    nfos = sum(1 for e in act.values() if e.get("nfo") and Path(e["nfo"]).exists())
+    print(f"episodes: {len(act)} known ({len(listed & set(act))} listed now): "
+          f"{len(stat['new'])} new, {len(stat['current'])} current, {len(stat['expired'])} expired; "
+          f"{len(eps) - len(act)} ignored; {numbered} numbered, "
+          f"{sum(1 for e in act.values() if e.get('meta')) - numbered} without number; "
+          f"{down} downloaded ({nfos} .nfo), {len(act) - down} not downloaded")
+
+    def section(title, items):
+        if items:
+            print(f"\n{title} ({len(items)}):")
+            for line in items:
+                print("  " + line)
+
+    section("new", sorted(f"{info_name(act[k], a)} {info_flags(act[k])}" for k in stat["new"]))
+    soon = utcnow().timestamp() + 48 * 3600
+    exp = []
+    for k in stat["new"] + stat["current"]:
+        until = parse_time((act[k].get("avail") or {}).get("mediathekuntil"))
+        if until and until.timestamp() <= soon:
+            past = " (end date passed; --refresh)" if until <= utcnow() else ""
+            gone = " (not listed anymore)" if act[k].get("unlisted") else ""
+            exp.append((until, f"{until.astimezone():%Y-%m-%d %H:%M}  {info_name(act[k], a)} "
+                               f"{info_flags(act[k])}{past}{gone}"))
+    section("expiring within 48 hours", [x for _, x in sorted(exp)])
+    section("expired but downloaded", sorted(
+        f"{info_name(act[k], a)} {info_flags(act[k])}" for k in stat["expired"]
+        if act[k].get("file") and Path(act[k]["file"]).exists()))
+    known = {Path(e["file"]).name for e in eps.values() if e.get("file")}
+    section("untracked", sorted(p.name for p in Path(".").glob("*.mkv") if p.name not in known))
+
+
 # ---------------------------------------------------------------- list-validate
 # Expected "list" results (order does not matter, compared by video ID).
 # Regenerate an entry with
@@ -2124,14 +2278,25 @@ def from_file_urls():
 
 def list_index_urls(a):
     """play URLs of all index pages of a.index_urls, in their order, each
-    video once; the state remembers each index page's list"""
+    video once; the state remembers each index page's list (and its summary
+    line); episodes listed before but not now are checked (check_vanished)"""
     urls, seen = [], set()
+    before = set()
+    if a.state:
+        for v in a.state.data["series"].values():
+            before |= set(v.get("episodes") or [])
+        # not listed anymore at an earlier run but yt-dlp still found them
+        before |= {k for k, e in a.state.data["episodes"].items() if e.get("unlisted")}
     for iu in a.index_urls:
         if len(a.index_urls) > 1:
             print(f"=== index {iu}", file=sys.stderr)
-        got = index_play_urls(iu, a.trailers, a.extras, a.variants)
+        with CaptureStderr() as cap:
+            got = index_play_urls(iu, a.trailers, a.extras, a.variants)
         if a.state and not getattr(a, "dry_run", False) and a.cmd != "list-title":
             a.state.update_series(iu, got)
+            summ = [l for l in cap.text.splitlines() if " videos listed" in l]
+            if summ:
+                a.state.data["series"][iu.split("#")[0]]["summary"] = summ[-1]
             a.state.save()
         for u in got:
             if video_key(u) not in seen:
@@ -2139,7 +2304,91 @@ def list_index_urls(a):
                 urls.append(u)
     if len(a.index_urls) > 1:
         print(f"=== {len(urls)} videos from {len(a.index_urls)} index pages", file=sys.stderr)
+    if a.state and not getattr(a, "dry_run", False) and a.cmd != "list-title":
+        for k in seen:
+            e = a.state.data["episodes"].get(k)
+            if e and e.pop("unlisted", None):
+                a.state.dirty = True
+        check_vanished(a.state, before, seen)
+        a.state.save()
     return urls
+
+
+class CaptureStderr:
+    """copy of what is written to stderr inside the with block (still shown)"""
+    def __enter__(self):
+        self.orig, self.parts = sys.stderr, []
+        outer = self
+
+        class Tee:
+            def write(self, t):
+                outer.parts.append(t)
+                return outer.orig.write(t)
+
+            def __getattr__(self, n):
+                return getattr(outer.orig, n)
+        sys.stderr = Tee()
+        return self
+
+    def __exit__(self, *exc):
+        sys.stderr = self.orig
+        self.text = "".join(self.parts)
+        return False
+
+
+def parse_time(t):
+    """aware datetime of an ISO time string, or None"""
+    import datetime
+    if not t:
+        return None
+    t = t.strip().replace("Z", "+00:00")
+    t = re.sub(r"(\.\d{6})\d+", r"\1", t)
+    try:
+        d = datetime.datetime.fromisoformat(t)
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+
+
+def utcnow():
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def check_vanished(st, before, listed):
+    """episodes (new/current, not ignored) that index pages listed before but
+    not now: expired if their Mediathek end date has passed, else ask yt-dlp
+    whether the video is still there (stays, or expired) and report"""
+    for k in sorted(before - listed):
+        e = st.data["episodes"].get(k)
+        if not e or e.get("ignored") or e.get("status") == "expired":
+            continue
+        name = e.get("file") or ((e.get("meta") or {}).get("title")) or e.get("url") or k
+        until = parse_time((e.get("avail") or {}).get("mediathekuntil"))
+        if until and until <= utcnow():
+            e["status"], e["expired"] = "expired", now_iso()
+            e.pop("unlisted", None)
+            st.log("expired", url=e.get("url"), file=e.get("file"), until=until.isoformat())
+            print(f"expired: {name} (as scheduled, {until.astimezone():%Y-%m-%d %H:%M})", file=sys.stderr)
+            st.dirty = True
+            continue
+        why = f"available until {until.astimezone():%Y-%m-%d %H:%M}" if until else "no end date known"
+        r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
+                            "--print", "id", e.get("url") or ""], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=300)
+        if r.returncode == 0 and r.stdout.strip():
+            e["unlisted"] = e.get("unlisted") or now_iso()
+            st.dirty = True
+            print(f"diagnostic: {name}: not listed anymore ({why}), but yt-dlp still finds it; "
+                  f"kept as {e.get('status') or 'current'}", file=sys.stderr)
+        else:
+            err = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}"
+            e["status"], e["expired"] = "expired", now_iso()
+            e.pop("unlisted", None)
+            st.log("expired", url=e.get("url"), file=e.get("file"), reason=err)
+            print(f"diagnostic: {name}: not listed anymore ({why}), yt-dlp: {err} -> expired",
+                  file=sys.stderr)
+            st.dirty = True
 
 
 def now_iso():
@@ -2153,7 +2402,11 @@ class State:
     episodes {video key: {"url", "file" (MKV name), "nfo", "is_episode",
                           "downloaded" (time), "metadata" (time)}}
     log      [{"time", "event", ...}]
-    settings {"ov_lang": remembered --ov-lang}"""
+    settings {"ov_lang": remembered --ov-lang}
+    Episodes also keep "meta" (yt-dlp fields for the .nfo, META_FIELDS),
+    "avail" (availability()), "status" new|current|expired (missing: current,
+    from older versions), "added", "expired" (times); series entries keep
+    "summary" (the listing's summary line)."""
 
     def __init__(self, path=STATE_FILE):
         self.path = Path(path)
@@ -2175,6 +2428,8 @@ class State:
         return self.data["episodes"].get(video_key(url))
 
     def set_ep(self, url, **kw):
+        if video_key(url) not in self.data["episodes"]:     # never seen before
+            kw = {"status": "new", "added": now_iso(), **kw}
         e = self.data["episodes"].setdefault(video_key(url), {})
         e["url"] = url
         e.update({k: v for k, v in kw.items() if v is not None})
@@ -2258,13 +2513,16 @@ def list_titles(urls, a=None):
         if e and e.get("file"):                 # known from .mttool.json
             return e["file"], (None if Path(e["file"]).exists() else
                                "seemingly deleted" if e.get("downloaded") else None)
-        r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
-                            "--print", INFO_FIELDS, url], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=300)
-        if r.returncode or not r.stdout.strip():
-            err = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}"
-            return None, f"{url}: {err}"
-        info = json.loads(r.stdout.strip().splitlines()[-1])
+        if e and e.get("meta"):                 # .nfo fields stored: no yt-dlp
+            info = e["meta"]
+        else:
+            r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
+                                "--print", INFO_FIELDS, url], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=300)
+            if r.returncode or not r.stdout.strip():
+                err = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}"
+                return None, f"{url}: {err}"
+            info = json.loads(r.stdout.strip().splitlines()[-1])
         notes = []
         stem, legacy = output_stem(info, url, a=a, notes=notes)
         name = stem + ".mkv"
@@ -2571,6 +2829,45 @@ def ytdlp_meta(url):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
+META_KEYS = ("id", "title", "description", "series", "season_number", "episode_number",
+             "timestamp", "upload_date", "release_date", "duration", "thumbnail",
+             "webpage_url", "channel", "extractor_key", "age_limit", "display_id")
+
+
+def meta_subset(info):
+    """the yt-dlp fields .nfo files are made of (thumbnails trimmed)"""
+    m = {k: info.get(k) for k in META_KEYS if info.get(k) is not None}
+    m["thumbnails"] = [{k: t[k] for k in ("url", "width", "height", "id", "preference") if t.get(k) is not None}
+                       for t in info.get("thumbnails") or [] if t.get("url")]
+    return m
+
+
+def store_meta(st, url, info):
+    if st and info:
+        st.set_ep(url, meta=meta_subset(info), meta_time=now_iso())
+
+
+def cached_meta(url, st=None, refresh=False):
+    """.nfo fields of url: from the state file if known, else yt-dlp (stored)"""
+    e = st.ep(url) if st else None
+    if e and e.get("meta") and not refresh:
+        return e["meta"]
+    info = ytdlp_meta(url)
+    store_meta(st, url, info)
+    return info
+
+
+def cached_avail(url, st=None, refresh=False):
+    """availability() of url, from the state file if known (stored)"""
+    e = st.ep(url) if st else None
+    if e and "avail" in e and not refresh:
+        return e["avail"]
+    av = availability(url)
+    if st and (av or not e or "avail" not in e):
+        st.set_ep(url, avail=av)
+    return av
+
+
 def http_get_bytes(url, tries=4, what=None):
     """download url; retries truncated transfers (IncompleteRead), timeouts
     and server errors, but not 4xx. what: name for the warnings (file)"""
@@ -2703,7 +3000,7 @@ def availability(url):
     return {k: v for k, v in out.items() if v}
 
 
-def nfo_add_url(nfo, url):
+def nfo_add_url(nfo, url, st=None):
     """add <mediathekurl> and the availability dates (availability()) to an
     existing .nfo that lacks them (in place, the rest of the file
     untouched); several root blocks: skipped"""
@@ -2715,7 +3012,7 @@ def nfo_add_url(nfo, url):
     if "<mediathekurl>" not in text:
         add["mediathekurl"] = url
     if not any(f"<{t}>" in text for t in AVAIL_TAGS):
-        add.update(availability(url))
+        add.update(cached_avail(url, st))
     if not add:
         return False
     m = list(re.finditer(r"</(movie|episodedetails|tvshow)>", text))
@@ -2736,7 +3033,8 @@ def write_metadata(url, a, dest_dir=Path(".")):
     episodes: <name>.nfo (episodedetails) + <name>-thumb.jpg, and in the folder
     tvshow.nfo / poster / fanart if missing; movies: <name>.nfo (movie) +
     <name>-poster / <name>-fanart"""
-    info = ytdlp_meta(url)
+    st = getattr(a, "state", None)
+    info = cached_meta(url, st, getattr(a, "refresh", False) or getattr(a, "force", False))
     series, season, episode = episode_info(info, url)
     epd = epdata_for(info, url, a) if not getattr(a, "no_epdata", False) else None
     if epd:
@@ -2756,7 +3054,7 @@ def write_metadata(url, a, dest_dir=Path(".")):
               "nfo": nfo.name, "file": stem + ".mkv", "written": False}
     if nfo.exists() and not a.force:
         if not a.dry_run:
-            nfo_add_url(nfo, url)
+            nfo_add_url(nfo, url, st)
         print(f"skip: {nfo} already exists (--force overwrites)", file=sys.stderr)
         return result
     day = None
@@ -2787,7 +3085,7 @@ def write_metadata(url, a, dest_dir=Path(".")):
     sub_el(root, "studio", studio)
     sub_el(root, "uniqueid", info.get("id"), type=(studio or "mediathek").lower(), default="true")
     sub_el(root, "mediathekurl", url)
-    for k, v in availability(url).items():
+    for k, v in cached_avail(url, st, getattr(a, "refresh", False) or getattr(a, "force", False)).items():
         sub_el(root, k, v)
     if epd:
         sub_el(root, "premiered", day)
@@ -2976,7 +3274,7 @@ def metadata_many(urls, a, series_url=None):
         if e and e.get("nfo"):                  # known from .mttool.json: no yt-dlp
             if Path(e["nfo"]).exists() and (not e.get("is_episode") or Path("tvshow.nfo").exists()):
                 if not a.dry_run and e["nfo"] not in shared_nfos:
-                    nfo_add_url(Path(e["nfo"]), url)
+                    nfo_add_url(Path(e["nfo"]), url, st)
                 print(f"skip: {e['nfo']} already exists", file=sys.stderr)
                 continue
             if not Path(e["nfo"]).exists() and e.get("metadata"):
@@ -3177,6 +3475,8 @@ def download_one(url, a):
         info = json.loads(info_path.read_text(encoding="utf-8"))
         if info.get("_type") == "playlist":
             sys.exit("URL is a playlist/index page; pass a single video URL")
+        if getattr(a, "state", None) and not a.dry_run and not a.info_json:
+            store_meta(a.state, url, info)
         formats = info.get("formats") or [info]
 
         video = pick_video(formats, a.prefer_codec, a.max_height)
@@ -4230,7 +4530,7 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,ignore,purge,fix-subs,selfupdate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{info,list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,ignore,purge,fix-subs,selfupdate}")
 
     def epdata_opts(p):
         p.add_argument("--epdata", metavar="FILE",
@@ -4264,6 +4564,15 @@ def main():
                        help="also keep extras (ZDF/ARD series: videos without episode number)")
         p.add_argument("--variants", action="store_true",
                        help="ARD: also list audio description / sign language versions")
+    p = sub.add_parser("info", help=f"status of this directory's series ({FROM_FILE}): new, "
+                                    "expiring, expired, untracked episodes")
+    p.add_argument("--refresh", action="store_true",
+                   help=f"list the {FROM_FILE} pages again, fetch data of new episodes")
+    p.add_argument("--update", action="store_true", help='move "new" episodes to "current"')
+    p.add_argument("--trailers", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--extras", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--variants", action="store_true", help=argparse.SUPPRESS)
+    epdata_opts(p)
     p = sub.add_parser("list", help="print the play URLs of an ARD/ZDF/ARTE index page")
     list_opts(p)
     p = sub.add_parser("list-download", help="download all videos of an ARD/ZDF/ARTE index page")
@@ -4357,7 +4666,10 @@ def main():
         globals()["EPDATA_FILE"] = a.epdata
     a.output = getattr(a, "output", None)
     a.info_json = getattr(a, "info_json", None)
-    a.state = State() if a.cmd in ("list-download", "list-download-metadata", "list-download-all",
+    if a.cmd == "info":
+        a.index_urls = from_file_urls()
+        a.index_url = a.index_urls[0]
+    a.state = State() if a.cmd in ("info", "list-download", "list-download-metadata", "list-download-all",
                                    "download-all",
                                    "list-title",
                                    "download", "download-metadata") else None
@@ -4387,6 +4699,8 @@ def main():
         return purge(a)
     if a.cmd == "ignore":
         return ignore(a)
+    if a.cmd == "info":
+        return info_cmd(a)
     if a.cmd == "fix-subs":
         return fix_subs(a)
     if a.cmd == "selfupdate":
@@ -4449,7 +4763,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 61)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 62)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4463,6 +4777,30 @@ if __name__ == "__main__":
 #   to .mttool.json, warning if both exist) using only the standard
 #   library plus the command line tools yt-dlp and ffmpeg (no other packages).
 #   First CLI argument is a command; no argument prints the usage:
+#     info [--refresh] [--update]
+#                               status of the series of this directory, from
+#                               the state file; index pages only from
+#                               00from.txt (no URL argument). No state file:
+#                               list all pages and store all .nfo data
+#                               (yt-dlp META_FIELDS subset as "meta",
+#                               availability() as "avail"; 4 in parallel,
+#                               saved every 20), also for older state files
+#                               whose listed, not expired entries lack it.
+#                               --refresh: list again (new/removed/expired
+#                               handling as for list-download*), fetch data
+#                               only for videos without. --update: all "new"
+#                               -> "current" (logged). Output: each page's
+#                               stored summary line, a counts line (known,
+#                               listed now, new/current/expired, ignored,
+#                               numbered/without number, downloaded/.nfo),
+#                               then sections "new", "expiring within 48
+#                               hours" (end date <= now+48h, local time
+#                               first, sorted; marks "end date passed" and
+#                               "not listed anymore"), "expired but
+#                               downloaded", "untracked" (*.mkv no entry
+#                               knows), lines "<name> [mkv:downloaded|-
+#                               nfo:written|- images:N|-]"; name = the file
+#                               stem or the name it would get.
 #     list INDEX_URL            print the play URLs of an ARD/ZDF/ARTE index page
 #     list-title INDEX_URL      print the file names list-download would
 #                               create (--url: name TAB video URL),
@@ -4868,6 +5206,26 @@ if __name__ == "__main__":
 #   is gone, warn "seemingly deleted" and do not fetch it again. list-title
 #   prints known names without yt-dlp. --refresh ignores the state. Not in
 #   --dry-run.
+#   Every entry also stores the .nfo data: "meta" (yt-dlp fields id, title,
+#   description, series, season/episode number, timestamp, upload/release
+#   date, duration, thumbnail(s) trimmed to url/width/height/id/preference,
+#   webpage_url, channel, extractor_key, age_limit, display_id; "meta_time")
+#   and "avail" (availability dates, {} if none), from downloads (yt-dlp -J),
+#   info and the metadata commands; .nfo files are built from it (yt-dlp only
+#   if missing or with --refresh/--force), list-title names come from it.
+#   "status": a video never seen before gets "new" (and "added"); entries
+#   without status (older files) count as "current"; only info --update
+#   moves new -> current. After listing (not list-title, not --dry-run),
+#   every not ignored, not expired video that was in some stored page list
+#   (or flagged "unlisted") but in none now: end date (avail mediathekuntil)
+#   passed -> "expired" ("expired" time, log, "expired: NAME (as
+#   scheduled, …)"); else yt-dlp --print id: found -> keep, flag "unlisted"
+#   (cleared when listed again), print "diagnostic: NAME: not listed anymore
+#   (available until …|no end date known), but yt-dlp still finds it";
+#   not found -> "expired" with the error as diagnostic. Series entries keep
+#   the listing's summary line ("summary", stderr captured while listing).
+#   The file was named .mediathek_mkv.json before: rename it when found
+#   (not for selfupdate/list-validate), warn and use .mttool.json if both.
 #
 # Prompt 6c (epdata.xml series names):
 #   epdata.xml (default /usr/local/claude/etc/epdata.xml, --epdata FILE,
