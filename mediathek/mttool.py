@@ -505,7 +505,7 @@
 #     are skipped.
 #   - Work in ./.tmp/, result moved into place only after a successful mux.
 # ============================================================================
-"""Download a Mediathek video (ZDF etc.) via yt-dlp and build one MKV with:
+"""Download an ARD/ZDF/ARTE Mediathek video via yt-dlp and build one MKV with:
 
   * the best video stream
   * every distinct audio track (best copy each), ordered:
@@ -4248,12 +4248,12 @@ def main():
                             f"in {FROM_FILE}, one per line)")
         p.add_argument("--trailers", action="store_true", help="include trailers")
         p.add_argument("--extras", action="store_true",
-                       help="ZDF series: also keep videos without episode number")
+                       help="also keep extras (ZDF/ARD series: videos without episode number)")
         p.add_argument("--variants", action="store_true",
                        help="ARD: also list audio description / sign language versions")
-    p = sub.add_parser("list", help="print play URLs found on a ZDF index page")
+    p = sub.add_parser("list", help="print the play URLs of an ARD/ZDF/ARTE index page")
     list_opts(p)
-    p = sub.add_parser("list-download", help="download all videos of a ZDF index page")
+    p = sub.add_parser("list-download", help="download all videos of an ARD/ZDF/ARTE index page")
     list_opts(p)
     dl_opts(p)
     p = sub.add_parser("list-title", help="print the file names list-download would create")
@@ -4447,7 +4447,7 @@ if __name__ == "__main__":
 #   state file keeps the old name .mediathek_mkv.json) using only the standard
 #   library plus the command line tools yt-dlp and ffmpeg (no other packages).
 #   First CLI argument is a command; no argument prints the usage:
-#     list INDEX_URL            print play URLs found on a ZDF index page
+#     list INDEX_URL            print the play URLs of an ARD/ZDF/ARTE index page
 #     list-title INDEX_URL      print the file names list-download would
 #                               create (--url: name TAB video URL),
 #                               using only yt-dlp metadata
