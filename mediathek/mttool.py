@@ -2,6 +2,16 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 69
+#   - ARD: new <mediathekbroadcast> (and "avail"), the TV broadcast the
+#     Mediathek release belongs to (item API broadcastedOn; usually ~48 h
+#     after the video appears). ARD <mediathekfrom> is now when a listing of
+#     this script first saw the video ("added", as UTC), as ARD has no
+#     online-since date (its other date, also yt-dlp's timestamp, is an
+#     older broadcast). Stored "avail" of older versions is fetched again
+#     (info, metadata commands); availability tags in existing .nfo files
+#     are replaced when they differ. info shows "broadcast …" for new ones.
+#
 # Version 68
 #   - File name arguments (download*, ignore) also match videos not yet
 #     downloaded, by the name they would get (as info lists them, from the
@@ -621,7 +631,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 68
+VERSION = 69
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1909,7 +1919,7 @@ def info_cmd(a):
         print(("creating " if created else "refreshing ") + STATE_FILE, file=sys.stderr)
         urls = list_index_urls(a)
         listed = [u for u in not_ignored(urls, st)]
-        todo = [u for u in listed if not (st.ep(u) or {}).get("meta") or "avail" not in (st.ep(u) or {})]
+        todo = [u for u in listed if not (st.ep(u) or {}).get("meta") or avail_stale(st.ep(u))]
     else:
         listed, todo = [], []
     # older state files: entries of listed episodes without stored .nfo data
@@ -1919,7 +1929,7 @@ def info_cmd(a):
             keys |= set(v.get("episodes") or [])
         todo = [e["url"] for k, e in st.data["episodes"].items()
                 if k in keys and e.get("url") and not e.get("ignored")
-                and e.get("status") != "expired" and (not e.get("meta") or "avail" not in e)]
+                and e.get("status") != "expired" and (not e.get("meta") or avail_stale(e))]
     if todo:
         print(f"fetching .nfo data of {len(todo)} videos (yt-dlp, 4 in parallel)", file=sys.stderr)
 
@@ -1927,7 +1937,7 @@ def info_cmd(a):
             try:
                 e = st.ep(u) or {}
                 m = None if e.get("meta") else ytdlp_meta(u)
-                av = None if "avail" in e else availability(u)
+                av = availability(u, e.get("added")) if avail_stale(e) else None
                 return u, m, av, None
             except Exception as ex:
                 return u, None, None, ex
@@ -1940,7 +1950,7 @@ def info_cmd(a):
                 if m:
                     store_meta(st, u, m)
                 if av is not None:
-                    st.set_ep(u, avail=av)
+                    st.set_ep(u, avail=av, avail_v=AVAIL_VERSION)
                 if n % 20 == 0:
                     st.save()
                     print(f"  {n}/{len(todo)}", file=sys.stderr)
@@ -1983,7 +1993,10 @@ def info_print(st, a):
             for line in items:
                 print("  " + line)
 
-    section("new", sorted(f"{info_name(act[k], a)} {info_flags(act[k])}" for k in stat["new"]))
+    def bc(e):
+        t = parse_time((e.get("avail") or {}).get("mediathekbroadcast"))
+        return f" broadcast {t.astimezone():%Y-%m-%d %H:%M}" if t else ""
+    section("new", sorted(f"{info_name(act[k], a)} {info_flags(act[k])}{bc(act[k])}" for k in stat["new"]))
     soon = utcnow().timestamp() + 48 * 3600
     exp = []
     for k in stat["new"] + stat["current"]:
@@ -2931,14 +2944,19 @@ def cached_meta(url, st=None, refresh=False):
     return info
 
 
+def avail_stale(e):
+    """stored availability missing or from an older version"""
+    return not e or "avail" not in e or (e.get("avail_v") or 1) < AVAIL_VERSION
+
+
 def cached_avail(url, st=None, refresh=False):
     """availability() of url, from the state file if known (stored)"""
     e = st.ep(url) if st else None
-    if e and "avail" in e and not refresh:
+    if not avail_stale(e) and not refresh:
         return e["avail"]
-    av = availability(url)
-    if st and (av or not e or "avail" not in e):
-        st.set_ep(url, avail=av)
+    av = availability(url, (e or {}).get("added"))
+    if st and (av or avail_stale(e)):
+        st.set_ep(url, avail=av, avail_v=AVAIL_VERSION)
     return av
 
 
@@ -3037,13 +3055,30 @@ def urls_from_nfo(path):
     return urls
 
 
-AVAIL_TAGS = ("mediathekfrom", "mediathekloginonlyuntil", "mediathekuntil")
+AVAIL_TAGS = ("mediathekfrom", "mediathekbroadcast", "mediathekloginonlyuntil", "mediathekuntil")
+AVAIL_VERSION = 2       # stored "avail" of older versions is fetched again
 
 
-def availability(url):
+def local_to_utc_iso(t):
+    """state time (server local, no zone) -> ISO UTC "...Z" """
+    import datetime
+    try:
+        d = datetime.datetime.fromisoformat(t)
+    except (TypeError, ValueError):
+        return None
+    if d.tzinfo is None:
+        d = d.astimezone()
+    return d.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def availability(url, added=None):
     """{"mediathekfrom": since when the video is online, "mediathekuntil":
-    until when, "mediathekloginonlyuntil": ARD only, before that only for
-    signed-in users} as ISO times, as far as the Mediathek says; {} if not"""
+    until when, "mediathekbroadcast": ARD, the TV broadcast this Mediathek
+    release belongs to, "mediathekloginonlyuntil": ARD, before that only for
+    signed-in users} as ISO times, as far as the Mediathek says; {} if not.
+    ARD does not say since when a video is online (its other date is an
+    older broadcast): mediathekfrom is "added", when a listing of this
+    script first saw it (state time, given as added)."""
     def iso(v):
         return v.strip() if isinstance(v, str) and re.match(r"\d{4}-\d\d-\d\dT", v.strip()) else None
     out = {}
@@ -3052,8 +3087,8 @@ def availability(url):
             w = (json.loads(http_get(f"{ARD_API}/pages/ard/item/{video_key(url)}?embedded=true"))
                  .get("widgets") or [{}])[0]
             meta = ((w.get("mediaCollection") or {}).get("embedded") or {}).get("meta") or {}
-            starts = sorted(x for x in (iso(meta.get("broadcastedOnDateTime")), iso(w.get("broadcastedOn"))) if x)
-            out = {"mediathekfrom": starts[0] if starts else None,
+            out = {"mediathekfrom": local_to_utc_iso(added) if added else None,
+                   "mediathekbroadcast": iso(w.get("broadcastedOn")),
                    "mediathekloginonlyuntil": iso(w.get("loginOnlyUntil")),
                    "mediathekuntil": iso(w.get("availableTo") or meta.get("availableToDateTime"))}
         elif ARTE_PID_RE.search(url):
@@ -3085,20 +3120,23 @@ def nfo_add_url(nfo, url, st=None):
     add = {}
     if "<mediathekurl>" not in text:
         add["mediathekurl"] = url
-    if not any(f"<{t}>" in text for t in AVAIL_TAGS):
-        add.update(cached_avail(url, st))
+    if len(re.findall(r"</(movie|episodedetails|tvshow)>", text)) != 1:
+        return False
+    cur = cached_avail(url, st)
+    old = dict(re.findall(r"<(%s)>([^<]*)</\1>" % "|".join(AVAIL_TAGS), text))
+    if cur and any(old.get(t) != cur.get(t) for t in AVAIL_TAGS):
+        text = re.sub(r"^[ \t]*<(%s)>[^<]*</\1>[ \t]*\n?" % "|".join(AVAIL_TAGS), "", text, flags=re.M)
+        add.update(cur)
     if not add:
         return False
     m = list(re.finditer(r"</(movie|episodedetails|tvshow)>", text))
-    if len(m) != 1:
-        return False
     from xml.sax.saxutils import escape
     head = text[:m[0].start()]
     indent = "  " if head.endswith("\n") or head.rstrip(" ").endswith("\n") else ""
     lines = "".join(f"{indent}<{k}>{escape(v)}</{k}>\n" for k, v in add.items())
     new = head.rstrip(" ") + lines + text[m[0].start():]
     Path(nfo).write_text(new, encoding="utf-8")
-    print(f"added: {', '.join('<' + k + '>' for k in add)} to {nfo}", file=sys.stderr)
+    print(f"updated: {', '.join('<' + k + '>' for k in add)} in {nfo}", file=sys.stderr)
     return True
 
 
@@ -4883,7 +4921,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 68)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 69)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5015,13 +5053,18 @@ if __name__ == "__main__":
 #                               the closing root tag, nothing else changed;
 #                               not for .nfo shared by several URLs or with
 #                               several root blocks). Likewise availability
-#                               (ISO times as given; added when none of the
-#                               three tags is present): <mediathekfrom>,
-#                               <mediathekuntil>, ARD <mediathekloginonlyuntil>.
-#                               ARD pages/ard/item/<id>: widgets[0] earlier
-#                               of mediaCollection.embedded.meta.
-#                               broadcastedOnDateTime / broadcastedOn,
-#                               availableTo, loginOnlyUntil; ZDF video page:
+#                               (ISO times as given; the tags are replaced
+#                               when they differ from the stored/fetched
+#                               ones): <mediathekfrom>, <mediathekuntil>,
+#                               ARD <mediathekbroadcast>,
+#                               <mediathekloginonlyuntil>.
+#                               ARD pages/ard/item/<id>: widgets[0]
+#                               broadcastedOn (broadcast), availableTo,
+#                               loginOnlyUntil; from = the entry's "added"
+#                               as UTC (ARD has no online-since date; meta
+#                               broadcastedOnDateTime is an older
+#                               broadcast). Stored with "avail_v": 2; older
+#                               "avail" is fetched again. ZDF video page:
 #                               "uploadDate" (else editorialDate), "expires"
 #                               (else endDate); ARTE player config
 #                               data.attributes.rights begin/end.
