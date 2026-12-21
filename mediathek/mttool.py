@@ -2,6 +2,11 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 64
+#   - yt-dlp errors quoted in messages lose "ERROR: [Extractor] <id>: " and
+#     "(caused by ...)": "warning: URL (title): Unable to download JSON
+#     metadata: HTTP Error 404: Not Found".
+#
 # Version 63
 #   - The title an index page lists for a video (ARD, ARTE) is kept in the
 #     state file ("list_title") and shown with the URL in messages: the
@@ -593,7 +598,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 63
+VERSION = 64
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1393,7 +1398,7 @@ def ard_ytdlp_entries(index_url):
                             "--no-warnings", index_url], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=300)
         if r.returncode:
-            raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else r.returncode)
+            raise RuntimeError(ytdlp_error(r.stderr) or r.returncode)
         out, todo = [], [json.loads(r.stdout)]
         while todo:
             e = todo.pop(0)
@@ -1904,7 +1909,7 @@ def info_cmd(a):
         with ThreadPoolExecutor(max_workers=4) as ex:
             for n, (u, m, av, err) in enumerate(ex.map(one, todo), 1):
                 if err:
-                    msg = str(err).strip().splitlines()[-1] if str(err).strip() else repr(err)
+                    msg = ytdlp_error(str(err)) or repr(err)
                     print(f"warning: {with_name(u, st)}: {msg}", file=sys.stderr)
                     continue
                 if m:
@@ -2397,7 +2402,7 @@ def check_vanished(st, before, listed):
             print(f"diagnostic: {name}: not listed anymore ({why}), but yt-dlp still finds it; "
                   f"kept as {e.get('status') or 'current'}", file=sys.stderr)
         else:
-            err = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}"
+            err = ytdlp_error(r.stderr) or f"rc {r.returncode}"
             e["status"], e["expired"] = "expired", now_iso()
             e.pop("unlisted", None)
             st.log("expired", url=e.get("url"), file=e.get("file"), reason=err)
@@ -2535,7 +2540,7 @@ def list_titles(urls, a=None):
                                 "--print", INFO_FIELDS, url], capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=300)
             if r.returncode or not r.stdout.strip():
-                err = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}"
+                err = ytdlp_error(r.stderr) or f"rc {r.returncode}"
                 return None, f"{url}: {err}"
             info = json.loads(r.stdout.strip().splitlines()[-1])
         notes = []
@@ -2835,12 +2840,23 @@ STUDIO = {"zdf": "ZDF", "ardbetamediathek": "ARD", "ardmediathek": "ARD", "ard":
           "artetv": "ARTE", "arte": "ARTE"}
 
 
+def ytdlp_error(stderr):
+    """yt-dlp's last error line without "ERROR: [Extractor] <id>: " and
+    "(caused by ...)", e.g. "Unable to download JSON metadata: HTTP Error 404:
+    Not Found" ("" if none)"""
+    lines = [l for l in (stderr or "").strip().splitlines() if l.strip()]
+    if not lines:
+        return ""
+    t = re.sub(r"^ERROR:\s*(?:\[[^\]]*\]\s*(?:\S+:\s+)?)?", "", lines[-1].strip())
+    return re.sub(r"\s*\(caused by .*\)\s*$", "", t) or lines[-1].strip()
+
+
 def ytdlp_meta(url):
     r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
                         "--print", META_FIELDS, url], capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=300)
     if r.returncode or not r.stdout.strip():
-        raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"rc {r.returncode}")
+        raise RuntimeError(ytdlp_error(r.stderr) or f"rc {r.returncode}")
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
@@ -4794,7 +4810,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 63)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 64)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5258,7 +5274,8 @@ if __name__ == "__main__":
 #   Entries keep "list_title", the title the index page listed (ARD teaser
 #   title, ARTE playlist title; ZDF none); messages show "URL (title)" with
 #   it, or the stored yt-dlp title: "=== [n] URL (title)" headers, info
-#   fetch warnings (last line of the error), expiry diagnostics, info names
+#   fetch warnings (last line of yt-dlp's error without "ERROR: [Extractor]
+#   <id>: " and "(caused by ...)"), expiry diagnostics, info names
 #   of entries without "meta".
 #   The file was named .mediathek_mkv.json before: rename it when found
 #   (not for selfupdate/list-validate), warn and use .mttool.json if both.
