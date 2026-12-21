@@ -2,6 +2,13 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 63
+#   - The title an index page lists for a video (ARD, ARTE) is kept in the
+#     state file ("list_title") and shown with the URL in messages: the
+#     "=== [n] URL (title)" lines of the download commands, info's fetch
+#     warnings ("warning: URL (title): error"), expiry diagnostics and info
+#     entries without other data.
+#
 # Version 62
 #   - State file renamed to .mttool.json; an old .mediathek_mkv.json in the
 #     current directory is renamed when found (warning if both exist).
@@ -586,7 +593,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 62
+VERSION = 63
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1597,6 +1604,7 @@ def ard_api_play_urls(index_url, trailers=False, extras=False, variants=False):
             chan = (target.get("partner") or "ard").lower()
             vshow = show or ard_slug((t.get("show") or {}).get("title") or "") or collection
             u = f"{ARD}/video/{vshow}/{ard_slug(title) or 'video'}/{chan}/{tid}"
+            LIST_TITLES[u] = title
             eps = epdata_series([(t.get("show") or {}).get("title"), j.get("title"), current_dir_name()])
             minimum = EPDATA_MIN_MINUTES.get(ep_key(eps["tag"])) if eps else None
             if minimum and t.get("duration"):
@@ -1796,6 +1804,7 @@ def arte_play_urls(index_url, trailers=False):
                 n_trailers += 1
                 continue
             urls.append(link)
+            LIST_TITLES[link] = t
             m = ARTE_TITLE_RE.match(t)
             if m:
                 n_numbered += 1
@@ -1840,7 +1849,7 @@ def info_name(e, a=None):
             return output_stem(m, e.get("url") or "", a=a, notes=[])[0]
         except Exception:
             return m.get("title") or e.get("url")
-    return e.get("url") or "?"
+    return f"{e['list_title']} ({e.get('url')})" if e.get("list_title") else e.get("url") or "?"
 
 
 def info_flags(e):
@@ -1895,7 +1904,8 @@ def info_cmd(a):
         with ThreadPoolExecutor(max_workers=4) as ex:
             for n, (u, m, av, err) in enumerate(ex.map(one, todo), 1):
                 if err:
-                    print(f"warning: {u}: {err}", file=sys.stderr)
+                    msg = str(err).strip().splitlines()[-1] if str(err).strip() else repr(err)
+                    print(f"warning: {with_name(u, st)}: {msg}", file=sys.stderr)
                     continue
                 if m:
                     store_meta(st, u, m)
@@ -2294,6 +2304,11 @@ def list_index_urls(a):
             got = index_play_urls(iu, a.trailers, a.extras, a.variants)
         if a.state and not getattr(a, "dry_run", False) and a.cmd != "list-title":
             a.state.update_series(iu, got)
+            for u in got:
+                e = a.state.data["episodes"].get(video_key(u))
+                if e is not None and LIST_TITLES.get(u) and e.get("list_title") != LIST_TITLES[u]:
+                    e["list_title"] = LIST_TITLES[u]
+                    a.state.dirty = True
             summ = [l for l in cap.text.splitlines() if " videos listed" in l]
             if summ:
                 a.state.data["series"][iu.split("#")[0]]["summary"] = summ[-1]
@@ -2363,7 +2378,7 @@ def check_vanished(st, before, listed):
         e = st.data["episodes"].get(k)
         if not e or e.get("ignored") or e.get("status") == "expired":
             continue
-        name = e.get("file") or ((e.get("meta") or {}).get("title")) or e.get("url") or k
+        name = e.get("file") or e.get("list_title") or ((e.get("meta") or {}).get("title")) or e.get("url") or k
         until = parse_time((e.get("avail") or {}).get("mediathekuntil"))
         if until and until <= utcnow():
             e["status"], e["expired"] = "expired", now_iso()
@@ -2829,6 +2844,22 @@ def ytdlp_meta(url):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
+LIST_TITLES = {}        # play URL -> title as the index page listed it
+
+
+def url_name(url, st=None):
+    """title of a video for messages: as listed on its index page, else the
+    stored yt-dlp title; None if unknown"""
+    e = (st.ep(url) if st else None) or {}
+    return e.get("list_title") or LIST_TITLES.get(url) or (e.get("meta") or {}).get("title")
+
+
+def with_name(url, st=None):
+    """'URL (title)' if the title is known"""
+    n = url_name(url, st)
+    return f"{url} ({n})" if n else url
+
+
 META_KEYS = ("id", "title", "description", "series", "season_number", "episode_number",
              "timestamp", "upload_date", "release_date", "duration", "thumbnail",
              "webpage_url", "channel", "extractor_key", "age_limit", "display_id")
@@ -3264,7 +3295,7 @@ def metadata_many(urls, a, series_url=None):
         e.get("nfo") for e in (st.data["episodes"].values() if st else []) if e.get("nfo")).items() if c > 1}
     quiet_skip_start(a)
     for n, url in enumerate(urls, 1):
-        header(a, f"=== [{n}] {url}")
+        header(a, f"=== [{n}] {with_name(url, st)}")
         e = st.ep(url) if st and not getattr(a, "refresh", False) and not a.force else None
         if e and (e.get("file") in shared or plain_leftover(e) or
                   (e.get("base") and e.get("file") and Path(e["file"]).exists()
@@ -4481,7 +4512,7 @@ def download_many(urls, a):
         a.collided = set()
     quiet_skip_start(a)
     for n, url in enumerate(urls, 1):
-        header(a, f"=== [{n}] {url}")
+        header(a, f"=== [{n}] {with_name(url, st)}")
         e = st.ep(url) if st and not getattr(a, "refresh", False) and not a.output else None
         if e and (e.get("file") in shared or plain_leftover(e)):   # same name: sort out
             e = None
@@ -4763,7 +4794,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 62)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 63)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5224,6 +5255,11 @@ if __name__ == "__main__":
 #   (available until …|no end date known), but yt-dlp still finds it";
 #   not found -> "expired" with the error as diagnostic. Series entries keep
 #   the listing's summary line ("summary", stderr captured while listing).
+#   Entries keep "list_title", the title the index page listed (ARD teaser
+#   title, ARTE playlist title; ZDF none); messages show "URL (title)" with
+#   it, or the stored yt-dlp title: "=== [n] URL (title)" headers, info
+#   fetch warnings (last line of the error), expiry diagnostics, info names
+#   of entries without "meta".
 #   The file was named .mediathek_mkv.json before: rename it when found
 #   (not for selfupdate/list-validate), warn and use .mttool.json if both.
 #
