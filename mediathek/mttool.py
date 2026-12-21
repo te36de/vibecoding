@@ -2,6 +2,13 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 70
+#   - ZDF https://www.zdf.de/filme as index page: the page itself has no
+#     movie links (built in the browser from api.zdf.de), so the movies come
+#     from ZDF's Mediathek sitemap (mediathek-sitemap.xml and its parts):
+#     all /filme/<slug>-movie-NNN pages (about 330), resolved to play URLs
+#     like other ZDF movie pages; /video/filme/... (film series) left out.
+#
 # Version 69
 #   - ARD: new <mediathekbroadcast> (and "avail"), the TV broadcast the
 #     Mediathek release belongs to (item API broadcastedOn; usually ~48 h
@@ -631,7 +638,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 69
+VERSION = 70
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1336,6 +1343,35 @@ def zdf_episode_numbers(html, slug):
     return (int(sm.group(1)), int(em.group(1))) if sm and em else None
 
 
+ZDF_SITEMAP = ZDF + "/mediathek-sitemap.xml"
+
+
+def zdf_sitemap_movies(trailers=False):
+    """https://www.zdf.de/filme: that page builds its rows in the browser
+    (api.zdf.de), so the movies are taken from ZDF's Mediathek sitemap
+    instead: every /filme/<slug>-movie-NNN page, resolved to its play URL
+    (/video/filme/... entries of the sitemap belong to film series and are
+    left out)"""
+    from concurrent.futures import ThreadPoolExecutor
+    parts = re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", http_get(ZDF_SITEMAP))
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        xmls = list(ex.map(lambda u: http_get(u) if u.endswith(".xml") else "", parts))
+    movies = []
+    for x in xmls:
+        movies += re.findall(r"<loc>\s*https://www\.zdf\.de(/filme/[a-z0-9-]+-movie-\d+)\s*</loc>", x)
+    movies = list(dict.fromkeys(movies))
+    n_trailers = 0
+    if not trailers:
+        keep = [m for m in movies if not re.search(r"/trailer(?:-|$)", m)]
+        n_trailers, movies = len(movies) - len(keep), keep
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        urls = [u for u in ex.map(zdf_play_url, movies) if u]
+    print(f"zdf: Filme (sitemap): {len(urls)} videos listed; numbered: 0 seasons, 0 episodes; "
+          f"{len(urls)} without number; skipped {n_trailers} trailers (--trailers), "
+          f"{len(movies) - len(urls)} without video", file=sys.stderr)
+    return urls
+
+
 def zdf_play_urls(index_url, trailers=False, extras=False):
     """Play URLs of all videos on a ZDF index page (collection, series, ...).
     Direct /video/ or /play/ links are used as they are; /filme/...-movie-NNN
@@ -1344,6 +1380,8 @@ def zdf_play_urls(index_url, trailers=False, extras=False):
     are kept (extras need --extras) and the result is sorted by season/episode."""
     from concurrent.futures import ThreadPoolExecutor
     base = index_url.split("?")[0].split("#")[0]
+    if re.fullmatch(r"https?://(?:www\.)?zdf\.de/filme/?", base):
+        return zdf_sitemap_movies(trailers)
     is_series = "/serien/" in base
     html = http_get(index_url)
     title = meta_tag(html, "og:title") or base.rstrip("/").rsplit("/", 1)[-1]
@@ -4921,7 +4959,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 69)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 70)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5207,6 +5245,13 @@ if __name__ == "__main__":
 #   "episodeInfo" (seasonNumber/episodeNumber, located after
 #   "canonical":"<slug>"), keep only numbered episodes (others need
 #   --extras), sort by season/episode. Fetch pages in parallel (8 threads).
+#   https://www.zdf.de/filme itself has no links in its HTML (rows come from
+#   api.zdf.de in the browser): read https://www.zdf.de/mediathek-sitemap.xml,
+#   fetch its part sitemaps (8 threads), take every distinct
+#   https://www.zdf.de/filme/<slug>-movie-NNN <loc> (not /video/filme/...,
+#   film series), drop trailer slugs unless --trailers, resolve each like a
+#   movie link; summary "zdf: Filme (sitemap): N videos listed; ...; skipped
+#   T trailers (--trailers), X without video".
 #   ARD Mediathek series pages, e.g. https://www.ardmediathek.de/serie/
 #   babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1,
 #   or short show URLs like https://www.ardmediathek.de/inallerfreundschaft
