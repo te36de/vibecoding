@@ -2,6 +2,10 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 65
+#   - ARD listings without the API (page + yt-dlp fallback) also keep the
+#     titles yt-dlp lists, for "URL (title)" messages.
+#
 # Version 64
 #   - yt-dlp errors quoted in messages lose "ERROR: [Extractor] <id>: " and
 #     "(caused by ...)": "warning: URL (title): Unable to download JSON
@@ -598,7 +602,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 64
+VERSION = 65
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1694,6 +1698,8 @@ def ard_html_play_urls(index_url, trailers=False, extras=False, variants=False):
         u = e.get("url") or e.get("webpage_url")
         k = video_key(u)
         n_yt += 1
+        if e.get("title"):
+            LIST_TITLES[u] = e["title"]
         if k not in found:
             mm = ARD_VIDEO_RE.search(u)
             nums = (e.get("season_number"), e.get("episode_number"))
@@ -4810,7 +4816,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 64)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 65)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5272,7 +5278,8 @@ if __name__ == "__main__":
 #   not found -> "expired" with the error as diagnostic. Series entries keep
 #   the listing's summary line ("summary", stderr captured while listing).
 #   Entries keep "list_title", the title the index page listed (ARD teaser
-#   title, ARTE playlist title; ZDF none); messages show "URL (title)" with
+#   title or, without the API, yt-dlp's flat-playlist title; ARTE playlist
+#   title; ZDF none); messages show "URL (title)" with
 #   it, or the stored yt-dlp title: "=== [n] URL (title)" headers, info
 #   fetch warnings (last line of yt-dlp's error without "ERROR: [Extractor]
 #   <id>: " and "(caused by ...)"), expiry diagnostics, info names
