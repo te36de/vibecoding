@@ -2,6 +2,13 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 66
+#   - Messages about a video name it first, the URL in parentheses at the end:
+#     "new episode: Title (URL)", "removed from the Mediathek: FILE (URL)",
+#     "=== [n] Title (URL)", "FAILED: Title (URL): …", info warnings, expiry
+#     diagnostics (file name if downloaded, else the listed/stored title;
+#     just the URL if neither is known).
+#
 # Version 65
 #   - ARD listings without the API (page + yt-dlp fallback) also keep the
 #     titles yt-dlp lists, for "URL (title)" messages.
@@ -602,7 +609,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 65
+VERSION = 66
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1860,7 +1867,7 @@ def info_name(e, a=None):
             return output_stem(m, e.get("url") or "", a=a, notes=[])[0]
         except Exception:
             return m.get("title") or e.get("url")
-    return f"{e['list_title']} ({e.get('url')})" if e.get("list_title") else e.get("url") or "?"
+    return with_name(e.get("url"), name=e.get("list_title")) or "?"
 
 
 def info_flags(e):
@@ -2389,7 +2396,7 @@ def check_vanished(st, before, listed):
         e = st.data["episodes"].get(k)
         if not e or e.get("ignored") or e.get("status") == "expired":
             continue
-        name = e.get("file") or e.get("list_title") or ((e.get("meta") or {}).get("title")) or e.get("url") or k
+        name = with_name(e.get("url"), st, e.get("file")) or k
         until = parse_time((e.get("avail") or {}).get("mediathekuntil"))
         if until and until <= utcnow():
             e["status"], e["expired"] = "expired", now_iso()
@@ -2479,11 +2486,12 @@ class State:
                 if video_key(u) not in before:
                     e = self.ep(u) or {}
                     self.log("episode added", series=key, url=u, file=e.get("file"))
-                    print(f"new episode: {e.get('file') or u}", file=sys.stderr)
+                    print(f"new episode: {with_name(u, self, e.get('file'))}", file=sys.stderr)
             for k in before - set(keys):
                 e = self.data["episodes"].get(k) or {}
                 self.log("episode removed", series=key, url=e.get("url") or k, file=e.get("file"))
-                print(f"removed from the Mediathek: {e.get('file') or e.get('url') or k}", file=sys.stderr)
+                print(f"removed from the Mediathek: {with_name(e.get('url'), self, e.get('file')) or k}",
+                      file=sys.stderr)
         for u in urls:
             if not self.ep(u):
                 self.set_ep(u)
@@ -2876,10 +2884,11 @@ def url_name(url, st=None):
     return e.get("list_title") or LIST_TITLES.get(url) or (e.get("meta") or {}).get("title")
 
 
-def with_name(url, st=None):
-    """'URL (title)' if the title is known"""
-    n = url_name(url, st)
-    return f"{url} ({n})" if n else url
+def with_name(url, st=None, name=None):
+    """'title (URL)' for messages about a video ('name (URL)' if a name is
+    given, e.g. its file); just the URL if no title is known"""
+    n = name or url_name(url, st)
+    return f"{n} ({url})" if n and url else n or url
 
 
 META_KEYS = ("id", "title", "description", "series", "season_number", "episode_number",
@@ -3048,7 +3057,7 @@ def availability(url):
             out = {"mediathekfrom": iso(f.group(1)) if f else None,
                    "mediathekuntil": iso(u.group(1)) if u else None}
     except Exception as e:
-        print(f"warning: no availability dates for {url}: {e}", file=sys.stderr)
+        print(f"warning: no availability dates for {with_name(url)}: {e}", file=sys.stderr)
         return {}
     return {k: v for k, v in out.items() if v}
 
@@ -3355,7 +3364,7 @@ def metadata_many(urls, a, series_url=None):
         except KeyboardInterrupt:
             raise
         except (Exception, SystemExit) as e:
-            print(f"FAILED: {url}: {e}", file=sys.stderr)
+            print(f"FAILED: {with_name(url, st)}: {e}", file=sys.stderr)
             failed.append(url)
         finally:
             if st and not a.dry_run:
@@ -4556,7 +4565,7 @@ def download_many(urls, a):
         except KeyboardInterrupt:
             raise
         except (Exception, SystemExit) as e:
-            print(f"FAILED: {url}: {e}", file=sys.stderr)
+            print(f"FAILED: {with_name(url, st)}: {e}", file=sys.stderr)
             failed.append(url)
         finally:
             if st and not a.dry_run:
@@ -4816,7 +4825,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 65)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 66)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5279,7 +5288,7 @@ if __name__ == "__main__":
 #   the listing's summary line ("summary", stderr captured while listing).
 #   Entries keep "list_title", the title the index page listed (ARD teaser
 #   title or, without the API, yt-dlp's flat-playlist title; ARTE playlist
-#   title; ZDF none); messages show "URL (title)" with
+#   title; ZDF none); messages name a video "<file or title> (URL)" with
 #   it, or the stored yt-dlp title: "=== [n] URL (title)" headers, info
 #   fetch warnings (last line of yt-dlp's error without "ERROR: [Extractor]
 #   <id>: " and "(caused by ...)"), expiry diagnostics, info names
