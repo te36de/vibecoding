@@ -2,6 +2,13 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 67
+#   - download, download-metadata, download-all: an argument (or stdin line)
+#     not starting with http(s):// is a file name (.mkv/.nfo or without
+#     extension, path allowed): its URL comes from the state file (file, .nfo
+#     or shared .id base name; all videos of a shared name), else from the
+#     .nfo's <mediathekurl>; unknown names: error, skipped.
+#
 # Version 66
 #   - Messages about a video name it first, the URL in parentheses at the end:
 #     "new episode: Title (URL)", "removed from the Mediathek: FILE (URL)",
@@ -609,7 +616,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 66
+VERSION = 67
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -4266,6 +4273,42 @@ def not_ignored(urls, st):
     return [u for u in urls if not (st.ep(u) or {}).get("ignored")]
 
 
+def find_by_name(st, target):
+    """state entries [(key, entry)] of a file name (with or without .mkv /
+    .nfo / directory; also the name shared by several .id<id> videos)"""
+    name = re.sub(r"\.(mkv|nfo)$", "", Path(target).name)
+    eps = st.data["episodes"].items() if st else []
+    hits = [(k, e) for k, e in eps if e.get("file") == name + ".mkv" or e.get("nfo") == name + ".nfo"]
+    return hits or [(k, e) for k, e in eps if e.get("base") == name]
+
+
+def resolve_targets(items, st):
+    """URLs for download arguments: URLs as they are; anything else is a file
+    name, looked up in the state file, else (.nfo, or NAME.nfo next to it)
+    the <mediathekurl> of that .nfo. Unknown names: error message, skipped"""
+    urls, bad = [], 0
+    for x in items:
+        if re.match(r"https?://", x):
+            urls.append(x)
+            continue
+        hits = find_by_name(st, x)
+        if hits:
+            if len(hits) > 1:
+                print(f"note: {x} is the name of {len(hits)} videos: using all of them", file=sys.stderr)
+            urls += [e["url"] for _, e in hits if e.get("url")]
+            continue
+        nfo = Path(x) if x.lower().endswith(".nfo") else Path(re.sub(r"\.mkv$", "", x) + ".nfo")
+        if nfo.exists() and "<mediathekurl>" in nfo.read_text(encoding="utf-8", errors="replace"):
+            urls += urls_from_nfo(str(nfo))
+            continue
+        print(f"error: {x}: neither a URL nor a file name known in {STATE_FILE} "
+              f"(nor a .nfo with <mediathekurl>)", file=sys.stderr)
+        bad += 1
+    if bad and not urls:
+        sys.exit(1)
+    return list(dict.fromkeys(urls))
+
+
 def ignore(a):
     """mark a video (URL, or file name with/without .mkv) as never to be
     downloaded again: no download, no "seemingly deleted" warning. Its files,
@@ -4283,10 +4326,7 @@ def ignore(a):
         hits = [(k, e)]
     else:
         name = re.sub(r"\.(mkv|nfo)$", "", target)
-        hits = [(k, e) for k, e in st.data["episodes"].items()
-                if e.get("file") == name + ".mkv" or e.get("nfo") == name + ".nfo"]
-        if not hits:
-            hits = [(k, e) for k, e in st.data["episodes"].items() if e.get("base") == name]
+        hits = find_by_name(st, target)
         if not hits:
             sys.exit(f"{name}: no video of that name in {STATE_FILE}")
         if len(hits) > 1:
@@ -4688,19 +4728,23 @@ def main():
     dl_opts(p)
     p = sub.add_parser("download-metadata",
                        help="write Kodi .nfo and image files for URL, or URLs from stdin")
-    p.add_argument("url", nargs="?")
+    p.add_argument("url", nargs="?", help="Mediathek URL, or a file name (.mkv/.nfo, with or "
+                                          "without extension) known in the state file")
     p.add_argument("--series-url", help="series page for tvshow.nfo/poster/fanart "
                                         "(default: found from the episode URL)")
     meta_opts(p)
     p = sub.add_parser("download-all", help="download URL (or URLs from stdin), then write its Kodi "
                                             ".nfo and images")
-    p.add_argument("url", nargs="?")
+    p.add_argument("url", nargs="?", help="Mediathek URL, or a file name (.mkv/.nfo, with or "
+                                          "without extension) known in the state file")
     p.add_argument("--series-url", help="series page for tvshow.nfo/poster/fanart "
                                         "(default: found from the episode URL)")
     dl_opts(p)
     p = sub.add_parser("download", help="download URL (or a .nfo's <mediathekurl>), "
                                         "or URLs / .nfo files read from stdin")
-    p.add_argument("url", nargs="?", help="Mediathek URL, or a .nfo file with <mediathekurl>")
+    p.add_argument("url", nargs="?", help="Mediathek URL, or a file name (.mkv/.nfo, with or "
+                                          "without extension) known in the state file or a .nfo "
+                                          "with <mediathekurl>")
     p.add_argument("-o", "--output", help="output .mkv (default: <title>.mkv)")
     p.add_argument("--info-json", help="use an existing 'yt-dlp -J' output instead of URL")
     dl_opts(p)
@@ -4785,21 +4829,21 @@ def main():
     if a.cmd == "list-download-metadata":
         urls = list_index_urls(a)
         return metadata_many(urls, a, series_url=a.index_url)
-    if a.cmd == "download-metadata":
-        if a.url:
-            return metadata_many([a.url], a)
-        urls = [l.strip() for l in sys.stdin if l.strip() and not l.lstrip().startswith("#")]
-        return metadata_many(urls, a)
-    if a.cmd == "download-all":
-        urls = [a.url] if a.url else [l.strip() for l in sys.stdin
+    def args_or_stdin():
+        items = [a.url] if a.url else [l.strip() for l in sys.stdin
                                        if l.strip() and not l.lstrip().startswith("#")]
+        return resolve_targets(items, a.state or State())
+    if a.cmd == "download-metadata":
+        return metadata_many(args_or_stdin(), a)
+    if a.cmd == "download-all":
+        urls = args_or_stdin()
         rc = download_many(urls, a)
         print(f"=== metadata for {len(urls)} video(s)", file=sys.stderr)
         a.force = False
         return max(rc, metadata_many(urls, a))
     if a.cmd == "download":
-        if a.url and a.url.lower().endswith(".nfo"):
-            nfo_urls = urls_from_nfo(a.url)
+        if a.url and not re.match(r"https?://", a.url):
+            nfo_urls = resolve_targets([a.url], a.state or State())
             if len(nfo_urls) == 1:
                 a.url = nfo_urls[0]
             else:                       # several episodes in one .nfo
@@ -4814,9 +4858,7 @@ def main():
                     a.state.save()
         if a.output:
             ap.error("-o needs a single URL")
-        urls = [l.strip() for l in sys.stdin if l.strip() and not l.lstrip().startswith("#")]
-        urls = [u for x in urls for u in (urls_from_nfo(x) if x.lower().endswith(".nfo") else [x])]
-        return download_many(urls, a)
+        return download_many(args_or_stdin(), a)
     ap.print_help()
     return 2
 
@@ -4825,7 +4867,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 66)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 67)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -4876,8 +4918,15 @@ if __name__ == "__main__":
 #     list-validate             run "list" on stored test pages, compare
 #     download [URL]            download URL, without URL read URLs line by
 #                               line from stdin (skip blank and # lines);
-#                               URL or a stdin line may be a .nfo file: use
-#                               its <mediathekurl> value(s) (error if none)
+#                               URL or a stdin line not starting with
+#                               http(s):// is a file name (.mkv, .nfo or no
+#                               extension; also for download-metadata and
+#                               download-all): URL(s) from the state file
+#                               (file/nfo name, else .id base name: all of
+#                               them, with a note), else <mediathekurl> of
+#                               that .nfo / NAME.nfo; else "error: NAME:
+#                               neither a URL nor a file name known …",
+#                               skipped (exit 1 if nothing is left)
 #   Multi-downloads continue after failures, print a summary, exit 1 if any
 #   failed. Must also work on Windows: call yt-dlp with --encoding utf-8 and
 #   read its output as UTF-8, set stdout/stderr errors="backslashreplace".
