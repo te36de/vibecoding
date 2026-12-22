@@ -2,6 +2,11 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 83
+#   - yt-dlp's --sleep-requests for zdf.de URLs is 1 s instead of 3 s
+#     (YTDLP_SLEEP); the gap between two mttool.py requests / yt-dlp runs
+#     to zdf.de stays 3 s (HOST_GAP).
+#
 # Version 82
 #   - --720p for the download commands: video at most 1280x720 and H.264
 #     (avc1) preferred over HEVC, unless --prefer-codec / --max-height say
@@ -719,7 +724,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 82
+VERSION = 83
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1457,6 +1462,7 @@ HTTP_LOCK = threading.Lock()
 HTTP_PAUSE_UNTIL = {}           # host -> time.time() until which to wait (429)
 PARALLEL = 1                    # fetches one after the other (ZDF blocks bursts)
 HOST_GAP = {"zdf.de": 3.0}      # seconds between two requests to such a host
+YTDLP_SLEEP = 1.0               # yt-dlp --sleep-requests for HOST_GAP hosts
 HOST_LAST = {}                  # host suffix -> time of the last request
 DEBUG = False                   # --debug: log every server request
 
@@ -1493,9 +1499,9 @@ def ytdlp_cmd(cmd):
     if url:
         throttle(url, "yt-dlp")
         host = urllib.parse.urlsplit(url).netloc.lower()
-        gap = next((g for k, g in HOST_GAP.items() if host == k or host.endswith("." + k)), None)
-        if gap and "--sleep-requests" not in cmd:
-            cmd = [cmd[0], "--sleep-requests", str(gap)] + list(cmd[1:])
+        slow = any(host == k or host.endswith("." + k) for k in HOST_GAP)
+        if slow and YTDLP_SLEEP and "--sleep-requests" not in cmd:
+            cmd = [cmd[0], "--sleep-requests", str(YTDLP_SLEEP)] + list(cmd[1:])
     return cmd
 
 
@@ -5307,7 +5313,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 82)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 83)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5832,7 +5838,8 @@ if __name__ == "__main__":
 # Server requests: never in parallel (PARALLEL = 1; ZDF answered bursts
 #   with HTTP 429 for minutes). HOST_GAP {"zdf.de": 3}: at least that many
 #   seconds between two requests (pages, images, HEAD, yt-dlp runs) to such
-#   a host, and yt-dlp gets --sleep-requests <gap> for its URLs. Every
+#   a host, and yt-dlp gets --sleep-requests 1 (YTDLP_SLEEP) for its
+#   URLs. Every
 #   request goes through throttle(url, how); --debug (anywhere on the
 #   command line, removed before argparse; also listed in --help) prints
 #   "debug YYYY-MM-DD HH:MM:SS.mmm <http|http (image)|http HEAD|yt-dlp>:
