@@ -2,6 +2,12 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 71
+#   - epdata matching also understands Mediathek titles with the series name
+#     at the end ("Das goldene Ei – Donna Leon") or with a number after it
+#     ("Donna Leon (20) – Reiches Erbe", also the typo "Donna Leon 82) – …";
+#     the number only helps when several episodes share a title).
+#
 # Version 70
 #   - ZDF https://www.zdf.de/filme as index page: the page itself has no
 #     movie links (built in the browser from api.zdf.de), so the movies come
@@ -638,7 +644,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 70
+VERSION = 71
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -2797,7 +2803,14 @@ def epdata_match(series, title, plot="", day=None):
     if EPDATA_VARIANT_RE.search(title or ""):
         return None, "another version (" + EPDATA_VARIANT_RE.search(title).group().strip(" ()") + ")"
     t = title or ""
-    t = re.sub(r"^\s*" + re.escape(series["name"]) + r"\s*[:\-–|]\s*", "", t, flags=re.I)
+    sn = re.escape(series["name"])
+    # "Donna Leon - X", "Donna Leon (20) – X", "Donna Leon 82) – X", "X – Donna Leon"
+    m = re.match(r"\s*" + sn + r"\s*(?:\(?(\d+)\)\s*)?[:\-–|]\s*", t, flags=re.I)
+    num = None
+    if m:
+        num, t = m.group(1), t[m.end():]
+    else:
+        t = re.sub(r"\s*[:\-–|]\s*" + sn + r"\s*$", "", t, flags=re.I)
     part = year = None
     m = re.search(r"\s*(?:\((\d)(?:/\d)?\)|-?\s*Teil\s*(\d))\s*$", t)
     if m:
@@ -2827,6 +2840,8 @@ def epdata_match(series, title, plot="", day=None):
             return h2
         return h
 
+    if num:
+        hits = narrow(hits, lambda e: num in (str(e.get("episode")), str(e.get("name"))), "number")
     if part:
         hits = narrow(hits, lambda e: e.get("titlepart") == part or
                       re.search(r"Teil\s*%s\s*$" % part, e.get("title") or ""), "part")
@@ -4959,7 +4974,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 70)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 71)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5471,7 +5486,9 @@ if __name__ == "__main__":
 #     episodes> two-digit; ids not starting with a digit get S00E<n-th of
 #     them by airdate>; no airdate: no SssEee. Airdates may be free text
 #     like "24. März 2008 (Das Erste) 13. Jan. 2008 (SF)": first date.
-#   - matching: drop "Series: " prefix, "(1)", "(1/2)", "Teil 1" (part),
+#   - matching: drop "Series: " / "Series (20) – " / "Series 82) – " prefix
+#     (the number narrows ties by episode id) or " – Series" suffix (any of
+#     : - – |), "(1)", "(1/2)", "Teil 1" (part),
 #     "(2023)" (year); compare letters/digits only with & = und and 1-12 as
 #     words (4 Finger = Vier Finger); epdata "X - Teil 1" counts as X; else
 #     a unique close match (difflib 0.85, keys differing in length by at
