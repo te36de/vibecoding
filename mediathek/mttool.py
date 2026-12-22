@@ -2,6 +2,11 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 82
+#   - --720p for the download commands: video at most 1280x720 and H.264
+#     (avc1) preferred over HEVC, unless --prefer-codec / --max-height say
+#     otherwise; if no format fits, the smallest one is taken with a warning.
+#
 # Version 81
 #   - FAILED / warning messages say who failed: "yt-dlp failed: URL not
 #     supported by yt-dlp (URL)", "ffmpeg failed (exit status 1; its messages
@@ -714,7 +719,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 81
+VERSION = 82
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -795,14 +800,20 @@ def codec_rank(vcodec, prefer_codec):
     return 0
 
 
-def pick_video(formats, prefer_codec, max_height=None):
+def pick_video(formats, prefer_codec, max_height=None, max_width=None):
     """Highest resolution wins, even if only offered with muxed audio (ZDF's
     4K is a progressive HEVC mp4); only its video stream is used.
     Ties: codec (HEVC before H.264 before AV1/VP9, --prefer-codec first),
     fps, video-only, main version, bitrate."""
     vids = [f for f in formats if is_video(f)]
-    if max_height:
-        vids = [f for f in vids if num(f.get("height")) <= max_height] or vids
+    if max_height or max_width:
+        ok = [f for f in vids if (not max_height or num(f.get("height")) <= max_height)
+              and (not max_width or num(f.get("width")) <= max_width)]
+        if not ok:
+            print(f"warning: no video format within {max_width or '-'}x{max_height or '-'}, "
+                  "taking the smallest", file=sys.stderr)
+            ok = [min(vids, key=lambda f: (num(f.get("height")), num(f.get("tbr"))))]
+        vids = ok
     if not vids:
         sys.exit("no video formats found")
 
@@ -3946,7 +3957,10 @@ def download_one(url, a):
             store_meta(a.state, url, info)
         formats = info.get("formats") or [info]
 
-        video = pick_video(formats, a.prefer_codec, a.max_height)
+        p720 = getattr(a, "p720", False)
+        video = pick_video(formats, a.prefer_codec or ("avc1" if p720 else "hevc"),
+                           720 if p720 and not a.max_height else a.max_height,
+                           1280 if p720 else None)
         tracks = pick_audio(formats, video)
         orig = next((t["lang"] for t in tracks if t["cls"] == 0), None)
         lang_order = [l for l in (orig, "deu") if l]
@@ -5060,10 +5074,13 @@ def main():
         p.add_argument("--no-epdata", action="store_true", help="name files after the Mediathek only")
 
     def dl_opts(p):
-        p.add_argument("--prefer-codec", default="hevc",
-                       help="preferred video codec at equal resolution: hevc (default), avc1, "
-                            "av01, vp9 or a vcodec prefix")
+        p.add_argument("--prefer-codec",
+                       help="preferred video codec at equal resolution: hevc (default; avc1 "
+                            "with --720p), avc1, av01, vp9 or a vcodec prefix")
         p.add_argument("--max-height", type=int, help="limit video resolution, e.g. 1080")
+        p.add_argument("--720p", dest="p720", action="store_true",
+                       help="at most 1280x720, H.264 preferred (for small players such as a "
+                            "Raspberry Pi 1)")
         p.add_argument("--ov-lang",
                        help="ARD: language of the original version's audio (ISO 639-2, e.g. "
                             f"fra); remembered in {STATE_FILE}, default eng")
@@ -5290,7 +5307,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 81)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 82)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5690,7 +5707,9 @@ if __name__ == "__main__":
 #   avc1/avc3/h264, before AV1, VP9; --prefer-codec, default hevc, moves a
 #   family or prefix to the front), fps, video-only, language_preference,
 #   bitrate;
-#   --max-height N limits the resolution. Audio: every distinct track
+#   --max-height N limits the resolution; --720p: at most 1280x720 (width
+#   and height), avc1 preferred unless --prefer-codec is given, max-height
+#   720 unless --max-height is given; nothing fits: the smallest, warning. Audio: every distinct track
 #   (key: language + track name; the name is the HLS rendition name in the
 #   format_id, e.g. hls-audio0-TV_Ton-11, VOA-STA-audio_0-Deutsch__
 #   Audiodeskription_, because ARTE puts the same format_note on all tracks),
