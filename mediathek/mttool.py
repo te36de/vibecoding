@@ -2,6 +2,12 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 72
+#   - ZDF movies (/play|video/filme/...) and videos of ZDF's collections of
+#     ARD/ARTE content (/serien/collection-index-page-...) are no longer
+#     named or described as episodes: the season/episode yt-dlp reports for
+#     them is ZDF's year + running number (e.g. S2026E237), not an episode.
+#
 # Version 71
 #   - epdata matching also understands Mediathek titles with the series name
 #     at the end ("Das goldene Ei – Donna Leon") or with a number after it
@@ -644,7 +650,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 71
+VERSION = 72
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1214,13 +1220,22 @@ def safe_name(s):
     return re.sub(r"\s+", " ", s) or "video"
 
 
+def zdf_pseudo_numbers(page):
+    """ZDF gives movies (/filme/...) and the videos of its collections of ARD
+    or ARTE content (/serien/collection-index-page-...) a season = year and
+    a running number (An Unfinished Film: season 2026, episode 237); those
+    are not episode numbers"""
+    return bool(re.search(r"zdf\.de/(?:play|video)/(?:filme/|serien/collection-index-page-)", page))
+
+
 def episode_info(info, url):
     """(series, season, episode); numbers from yt-dlp, else from the ZDF page,
     the ARD URL slug (...-s01-e02) or the ARTE title ("X - Staffel 2 (1/6)")"""
     series = info.get("series")
     season, episode = info.get("season_number"), info.get("episode_number")
     page = info.get("webpage_url") or url or ""
-    if (season is None or episode is None) and "zdf.de/" in page and "/serien/" in page:
+    if zdf_pseudo_numbers(page):
+        return series, None, None    if (season is None or episode is None) and "zdf.de/" in page and "/serien/" in page:
         try:
             n = zdf_episode_numbers(http_get(page), page.rstrip("/").rsplit("/", 1)[-1])
             if n:
@@ -4974,7 +4989,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 71)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 72)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5410,7 +5425,9 @@ if __name__ == "__main__":
 #   yt-dlp's title is only the episode name, take metadata.title from
 #   https://api.arte.tv/api/player/v2/config/<lang>/<programme id>)
 #   (series name from yt-dlp or the URL: ZDF /serien/<name>-NNN/, ARD
-#   /video/<show>/). Remove from the episode title what the name already
+#   /video/<show>/). ZDF /play|video/filme/... and /play|video/serien/
+#   collection-index-page-... videos are never episodes (yt-dlp's numbers
+#   there are ZDF's year + running number). Remove from the episode title what the name already
 #   says (series name only as a separate part, "Folge N", "Staffel N",
 #   "Episode N", "Season N",
 #   "S01E02", "(3/8)" and the separators around them); if nothing is left,
