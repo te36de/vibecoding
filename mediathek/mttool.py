@@ -2,6 +2,12 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 77
+#   - list-title prefixes each name with where the video is (ARD, ZDF,
+#     ARTE) and whose it is if different: ZDF/ARD and ZDF/ARTE for ZDF's
+#     copies (ids page-video-ard-..., page-video-artede-...), ARD/ZDF etc.
+#     for partner zdf/arte/3sat/... in ARD URLs. For spotting duplicates.
+#
 # Version 76
 #   - ZDF https://www.zdf.de/filme listing remembers which play URL each
 #     /filme/...-movie-NNN page leads to (state "zdf_movies"), so a refresh
@@ -678,7 +684,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 76
+VERSION = 77
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -2743,6 +2749,27 @@ def mediathek_stem(info, url, ep=None):
 INFO_FIELDS = "%(.{id,title,series,season_number,episode_number,webpage_url,description,timestamp})j"
 
 
+def source_label(url):
+    """where a video is hosted and, if different, whose it is: ARD, ZDF,
+    ARTE, or e.g. ZDF/ARD for ARD content in the ZDF Mediathek (ZDF ids
+    page-video-ard-..., page-video-artede-...; ARD URLs carry the partner,
+    /video/<show>/<title>/<partner>/<id>)"""
+    u = url or ""
+    if "zdf.de/" in u:
+        slug = u.rstrip("/").rsplit("/", 1)[-1]
+        m = re.match(r"page-video-(ard|artede|arte|3sat|kika|phoenix)-", slug)
+        return "ZDF/" + {"artede": "ARTE"}.get(m.group(1), m.group(1).upper()) if m else "ZDF"
+    if "ardmediathek.de/" in u:
+        m = re.search(r"/video/[^/]+/[^/]+/([^/]+)/[^/]+/?$", u)
+        p = (m.group(1) if m else "").lower()
+        if p in ("zdf", "arte", "3sat", "phoenix", "kika"):
+            return "ARD/" + p.upper()
+        return "ARD"
+    if "arte.tv/" in u:
+        return "ARTE"
+    return "?"
+
+
 def list_titles(urls, a=None):
     """print the file names list-download would create (no download)"""
     from concurrent.futures import ThreadPoolExecutor
@@ -2786,7 +2813,8 @@ def list_titles(urls, a=None):
                 failed += 1
                 print(f"FAILED: {note}", file=sys.stderr)
                 continue
-            print(f"{name}\t{url}" if getattr(a, "url", False) else name, flush=True)
+            line = f"{source_label(url):8s} {name}"
+            print(f"{line}\t{url}" if getattr(a, "url", False) else line, flush=True)
             if note:
                 print(f"   ({note})", file=sys.stderr, flush=True)
     return 1 if failed else 0
@@ -5123,7 +5151,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 76)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 77)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5163,11 +5191,15 @@ if __name__ == "__main__":
 #                               stem or the name it would get.
 #     list INDEX_URL            print the play URLs of an ARD/ZDF/ARTE index page
 #     list-title INDEX_URL      print the file names list-download would
-#                               create (--url: name TAB video URL),
+#                               create, each prefixed by source_label()
+#                               padded to 8 ("ARD", "ZDF", "ARTE",
+#                               "ZDF/ARD", "ZDF/ARTE", "ARD/ZDF" ...;
+#                               --url: "<label> name TAB video URL"),
 #                               using only yt-dlp metadata
 #                               (--print with title/series/season/episode,
-#                               4 in parallel); note on stderr if a file
-#                               exists or would be renamed
+#                               one at a time; stored "meta" if known);
+#                               note on stderr if a file exists or would be
+#                               renamed
 #     list-download INDEX_URL   download all of them (accepts the same
 #                               download options as download, except -o and
 #                               --info-json)
