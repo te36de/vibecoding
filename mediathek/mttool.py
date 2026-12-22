@@ -2,6 +2,16 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 75
+#   - No parallel fetching any more (PARALLEL = 1): ZDF blocked bursts of
+#     requests (HTTP 429 for minutes).
+#   - At least 3 s between two requests to zdf.de hosts (HOST_GAP), for
+#     page fetches, images and yt-dlp runs; yt-dlp also gets
+#     --sleep-requests 3 for zdf.de URLs.
+#   - --debug (anywhere on the command line): one stderr line per server
+#     request: "debug 2026-12-21 22:50:01.123 http|http (image)|http HEAD|
+#     yt-dlp: URL".
+#
 # Version 74
 #   - Page fetches wait and retry on HTTP 429/503 (Too Many Requests): Retry-
 #     After or 5, 10, 20 ... s (max 120 s, 6 tries), all threads pause for
@@ -661,7 +671,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 74
+VERSION = 75
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1218,6 +1228,8 @@ def ttml_to_ass(xml_bytes, title="Subtitles"):
 
 # ---------------------------------------------------------------- helpers
 def run(cmd, **kw):
+    if cmd and cmd[0] == "yt-dlp":
+        cmd = ytdlp_cmd(cmd)
     print("+ " + " ".join(cmd if len(cmd) < 40 else cmd[:40] + ["..."]), file=sys.stderr)
     subprocess.run(cmd, check=True, **kw)
 
@@ -1339,6 +1351,52 @@ TARGET_RE = re.compile(r'zdf\.de/(?:video|play)(/filme/[a-z0-9-]+-movie-\d+)/([a
 
 HTTP_LOCK = threading.Lock()
 HTTP_PAUSE_UNTIL = {}           # host -> time.time() until which to wait (429)
+PARALLEL = 1                    # fetches one after the other (ZDF blocks bursts)
+HOST_GAP = {"zdf.de": 3.0}      # seconds between two requests to such a host
+HOST_LAST = {}                  # host suffix -> time of the last request
+DEBUG = False                   # --debug: log every server request
+
+
+def throttle(url, how):
+    """wait so requests to a HOST_GAP host are that far apart; --debug: log
+    the request ("debug HH:MM:SS.mmm <how>: <url>")"""
+    import time
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    key = next((k for k in HOST_GAP if host == k or host.endswith("." + k)), None)
+    if key:
+        with HTTP_LOCK:
+            now = time.time()
+            start = max(now, HOST_LAST.get(key, 0) + HOST_GAP[key])
+            HOST_LAST[key] = start
+        if start > now:
+            time.sleep(start - now)
+    if DEBUG:
+        import datetime
+        print(f"debug {datetime.datetime.now():%Y-%m-%d %H:%M:%S.%f}"[:-3] + f" {how}: {url}",
+              file=sys.stderr, flush=True)
+
+
+def ytdlp_cmd(cmd):
+    """yt-dlp command line with throttling/logging for its URL; for HOST_GAP
+    hosts yt-dlp also sleeps between its own requests (--sleep-requests)"""
+    url = next((c for c in reversed(cmd) if isinstance(c, str) and re.match(r"https?://", c)), None)
+    if not url:
+        jf = next((cmd[i + 1] for i, c in enumerate(cmd[:-1]) if c == "--load-info-json"), None)
+        try:
+            url = json.loads(Path(jf).read_text(encoding="utf-8")).get("webpage_url") if jf else None
+        except (OSError, ValueError):
+            url = None
+    if url:
+        throttle(url, "yt-dlp")
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        gap = next((g for k, g in HOST_GAP.items() if host == k or host.endswith("." + k)), None)
+        if gap and "--sleep-requests" not in cmd:
+            cmd = [cmd[0], "--sleep-requests", str(gap)] + list(cmd[1:])
+    return cmd
+
+
+def ytdlp_run(cmd, **kw):
+    return subprocess.run(ytdlp_cmd(cmd), **kw)
 
 
 def http_get(url, tries=6):
@@ -1353,6 +1411,7 @@ def http_get(url, tries=6):
         if wait > 0:
             time.sleep(wait)
         req = urllib.request.Request(url, headers={"User-Agent": UA})
+        throttle(url, "http")
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return r.read().decode("utf-8", "replace")
@@ -1414,7 +1473,7 @@ def zdf_sitemap_movies(trailers=False):
     left out)"""
     from concurrent.futures import ThreadPoolExecutor
     parts = re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", http_get(ZDF_SITEMAP))
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
         xmls = list(ex.map(lambda u: http_get(u) if u.endswith(".xml") else "", parts))
     movies = []
     for x in xmls:
@@ -1424,7 +1483,7 @@ def zdf_sitemap_movies(trailers=False):
     if not trailers:
         keep = [m for m in movies if not re.search(r"/trailer(?:-|$)", m)]
         n_trailers, movies = len(movies) - len(keep), keep
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
         urls = [u for u in ex.map(zdf_play_url, movies) if u]
     print(f"zdf: Filme (sitemap): {len(urls)} videos listed; numbered: 0 seasons, 0 episodes; "
           f"{len(urls)} without number; skipped {n_trailers} trailers (--trailers), "
@@ -1448,7 +1507,7 @@ def zdf_play_urls(index_url, trailers=False, extras=False):
     title = re.split(r"\s+[-|]\s+(?:Staffel\s+\d+|.*jetzt streamen|ZDF\w*)", title)[0].strip()
     pages = [html]
     n_trailers, n_extras, numbered, keep = 0, 0, [], []
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
         if is_series:
             seasons = list(dict.fromkeys(SEASONS_RE.findall(html.replace('\\"', '"'))))
             if len(seasons) > 1:
@@ -1525,7 +1584,7 @@ def video_key(url):
 def ard_ytdlp_entries(index_url):
     """flat playlist entries yt-dlp finds for an ARD series/season URL"""
     try:
-        r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--flat-playlist", "-J",
+        r = ytdlp_run(["yt-dlp", "--encoding", "utf-8", "--flat-playlist", "-J",
                             "--no-warnings", index_url], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=300)
         if r.returncode:
@@ -1602,7 +1661,7 @@ def ard_grouping(gid):
         widgets = [w for w in j.get("widgets") or []
                    if w.get("compilationType") in ("itemsOfSeason", "itemsOfShow")]
         widgets.sort(key=lambda w: w.get("compilationType") != "itemsOfSeason")
-        with ThreadPoolExecutor(max_workers=8) as ex:
+        with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
             lists = list(ex.map(ard_widget_teasers, widgets))
         _ard_groupings[gid] = (j, list(zip(widgets, lists)))
     return _ard_groupings[gid]
@@ -1807,7 +1866,7 @@ def ard_html_play_urls(index_url, trailers=False, extras=False, variants=False):
     seasons = list(dict.fromkeys(m.group(0) for m in ARD_SEASON_RE.finditer(html)
                                  if (show is None or m.group(1) == show)
                                  and not (own and m.group(0) == own.group(0))))
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
         pages = [html] + list(ex.map(lambda p: http_get(ARD + p), seasons))
     if len(seasons) > 1:
         print(f"ard: {len(seasons)} season pages", file=sys.stderr)
@@ -1916,7 +1975,7 @@ def arte_play_urls(index_url, trailers=False):
         except Exception as e:
             print(f"warning: ARTE collection {x}: {e}", file=sys.stderr)
             return x, None
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
         results = list(ex.map(get, subs))
     colls = [(rc, title, items)]
     for x, res in results:
@@ -2029,7 +2088,7 @@ def info_cmd(a):
                 if k in keys and e.get("url") and not e.get("ignored")
                 and e.get("status") != "expired" and (not e.get("meta") or avail_stale(e))]
     if todo:
-        print(f"fetching .nfo data of {len(todo)} videos (yt-dlp, 4 in parallel)", file=sys.stderr)
+        print(f"fetching .nfo data of {len(todo)} videos (yt-dlp, one after the other)", file=sys.stderr)
 
         def one(u):
             try:
@@ -2039,7 +2098,7 @@ def info_cmd(a):
                 return u, m, av, None
             except Exception as ex:
                 return u, None, None, ex
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
             for n, (u, m, av, err) in enumerate(ex.map(one, todo), 1):
                 if err:
                     msg = ytdlp_error(str(err)) or repr(err)
@@ -2529,7 +2588,7 @@ def check_vanished(st, before, listed):
             st.dirty = True
             continue
         why = f"available until {until.astimezone():%Y-%m-%d %H:%M}" if until else "no end date known"
-        r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
+        r = ytdlp_run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
                             "--print", "id", e.get("url") or ""], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=300)
         if r.returncode == 0 and r.stdout.strip():
@@ -2673,7 +2732,7 @@ def list_titles(urls, a=None):
         if e and e.get("meta"):                 # .nfo fields stored: no yt-dlp
             info = e["meta"]
         else:
-            r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
+            r = ytdlp_run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
                                 "--print", INFO_FIELDS, url], capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=300)
             if r.returncode or not r.stdout.strip():
@@ -2692,7 +2751,7 @@ def list_titles(urls, a=None):
         return name, (notes, note)
 
     failed = 0
-    with ThreadPoolExecutor(max_workers=4) as ex:      # yt-dlp extraction is the slow part
+    with ThreadPoolExecutor(max_workers=PARALLEL) as ex:      # yt-dlp extraction is the slow part
         for url, (name, note) in zip(urls, ex.map(one, urls)):
             if isinstance(note, tuple):         # notes of this video come before its name
                 for msg in note[0]:
@@ -2998,7 +3057,7 @@ def ytdlp_error(stderr):
 
 
 def ytdlp_meta(url):
-    r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
+    r = ytdlp_run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
                         "--print", META_FIELDS, url], capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=300)
     if r.returncode or not r.stdout.strip():
@@ -3078,6 +3137,7 @@ def http_get_bytes(url, tries=4, what=None):
     for n in range(1, tries + 1):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
+            throttle(url, "http (image)")
             with urllib.request.urlopen(req, timeout=60) as r:
                 data = r.read()
                 want = r.headers.get("Content-Length")
@@ -3397,6 +3457,7 @@ def series_info(url):
                 try:
                     u = f"{ZDF}/assets/{name}~{w}x{h}"
                     req = urllib.request.Request(u, method="HEAD", headers={"User-Agent": UA})
+                    throttle(u, "http HEAD")
                     urllib.request.urlopen(req, timeout=30).close()
                     info["poster"] = u
                     break
@@ -3549,7 +3610,7 @@ def id_suffix(vid):
 
 def ytdlp_id(url):
     """yt-dlp's id of a video (for older state entries without it)"""
-    r = subprocess.run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
+    r = ytdlp_run(["yt-dlp", "--encoding", "utf-8", "--no-playlist", "--no-warnings",
                         "--print", "id", url], capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=300)
     if r.returncode or not r.stdout.strip():
@@ -4797,6 +4858,9 @@ def main():
     ap = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    ap.add_argument("--debug", action="store_true",
+                    help="log every request to a server (time, http or yt-dlp, URL); "
+                         "may be given anywhere on the command line")
     sub = ap.add_subparsers(dest="cmd", metavar="{info,list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,ignore,purge,fix-subs,selfupdate}")
 
     def epdata_opts(p):
@@ -4923,6 +4987,9 @@ def main():
     if len(sys.argv) < 2:
         ap.print_help()
         return 2
+    if "--debug" in sys.argv[1:]:
+        globals()["DEBUG"] = True
+        sys.argv = [x for x in sys.argv if x != "--debug"]
     a = ap.parse_args()
     if a.cmd and a.cmd not in ("selfupdate", "list-validate"):
         migrate_state_file()
@@ -5032,7 +5099,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 74)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 75)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5052,7 +5119,7 @@ if __name__ == "__main__":
 #                               00from.txt (no URL argument). No state file:
 #                               list all pages and store all .nfo data
 #                               (yt-dlp META_FIELDS subset as "meta",
-#                               availability() as "avail"; 4 in parallel,
+#                               availability() as "avail"; one at a time,
 #                               saved every 20), also for older state files
 #                               whose listed, not expired entries lack it.
 #                               --refresh: list again (new/removed/expired
@@ -5321,10 +5388,10 @@ if __name__ == "__main__":
 #   fetch <page>?staffel=N for every season; check every video page for its
 #   "episodeInfo" (seasonNumber/episodeNumber, located after
 #   "canonical":"<slug>"), keep only numbered episodes (others need
-#   --extras), sort by season/episode. Fetch pages in parallel (8 threads).
+#   --extras), sort by season/episode. Fetch pages one at a time.
 #   https://www.zdf.de/filme itself has no links in its HTML (rows come from
 #   api.zdf.de in the browser): read https://www.zdf.de/mediathek-sitemap.xml,
-#   fetch its part sitemaps (8 threads), take every distinct
+#   fetch its part sitemaps, take every distinct
 #   https://www.zdf.de/filme/<slug>-movie-NNN <loc> (not /video/filme/...,
 #   film series), drop trailer slugs unless --trailers, resolve each like a
 #   movie link; summary "zdf: Filme (sitemap): N videos listed; ...; skipped
@@ -5528,6 +5595,16 @@ if __name__ == "__main__":
 #   of entries without "meta".
 #   The file was named .mediathek_mkv.json before: rename it when found
 #   (not for selfupdate/list-validate), warn and use .mttool.json if both.
+#
+# Server requests: never in parallel (PARALLEL = 1; ZDF answered bursts
+#   with HTTP 429 for minutes). HOST_GAP {"zdf.de": 3}: at least that many
+#   seconds between two requests (pages, images, HEAD, yt-dlp runs) to such
+#   a host, and yt-dlp gets --sleep-requests <gap> for its URLs. Every
+#   request goes through throttle(url, how); --debug (anywhere on the
+#   command line, removed before argparse; also listed in --help) prints
+#   "debug YYYY-MM-DD HH:MM:SS.mmm <http|http (image)|http HEAD|yt-dlp>:
+#   URL" to stderr (for yt-dlp --load-info-json runs: the info's
+#   webpage_url).
 #
 # Prompt 6c (epdata.xml series names):
 #   epdata.xml (default /usr/local/claude/etc/epdata.xml, --epdata FILE,
