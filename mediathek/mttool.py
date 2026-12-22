@@ -2,6 +2,9 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 73
+#   - fixes version 72, which did not start (syntax error).
+#
 # Version 72
 #   - ZDF movies (/play|video/filme/...) and videos of ZDF's collections of
 #     ARD/ARTE content (/serien/collection-index-page-...) are no longer
@@ -650,7 +653,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 72
+VERSION = 73
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1235,7 +1238,8 @@ def episode_info(info, url):
     season, episode = info.get("season_number"), info.get("episode_number")
     page = info.get("webpage_url") or url or ""
     if zdf_pseudo_numbers(page):
-        return series, None, None    if (season is None or episode is None) and "zdf.de/" in page and "/serien/" in page:
+        return series, None, None
+    if (season is None or episode is None) and "zdf.de/" in page and "/serien/" in page:
         try:
             n = zdf_episode_numbers(http_get(page), page.rstrip("/").rsplit("/", 1)[-1])
             if n:
@@ -4989,7 +4993,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 72)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 73)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
