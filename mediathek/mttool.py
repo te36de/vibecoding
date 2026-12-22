@@ -2,6 +2,13 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 76
+#   - ZDF https://www.zdf.de/filme listing remembers which play URL each
+#     /filme/...-movie-NNN page leads to (state "zdf_movies"), so a refresh
+#     only fetches the sitemap and the pages of new movies (entries of
+#     movies gone from the sitemap are dropped; pages without a video are
+#     not remembered and tried again).
+#
 # Version 75
 #   - No parallel fetching any more (PARALLEL = 1): ZDF blocked bursts of
 #     requests (HTTP 429 for minutes).
@@ -671,7 +678,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 75
+VERSION = 76
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1463,6 +1470,7 @@ def zdf_episode_numbers(html, slug):
 
 
 ZDF_SITEMAP = ZDF + "/mediathek-sitemap.xml"
+ZDF_MOVIE_CACHE = {}    # /filme/<slug>-movie-NNN -> play URL; the state's "zdf_movies"
 
 
 def zdf_sitemap_movies(trailers=False):
@@ -1483,8 +1491,18 @@ def zdf_sitemap_movies(trailers=False):
     if not trailers:
         keep = [m for m in movies if not re.search(r"/trailer(?:-|$)", m)]
         n_trailers, movies = len(movies) - len(keep), keep
-    with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
-        urls = [u for u in ex.map(zdf_play_url, movies) if u]
+    known = sum(1 for mv in movies if ZDF_MOVIE_CACHE.get(mv))
+    if len(movies) > known:
+        print(f"zdf: Filme (sitemap): {len(movies)} movie pages, {known} known, "
+              f"fetching {len(movies) - known}", file=sys.stderr)
+    urls = []
+    for mv in movies:
+        u = ZDF_MOVIE_CACHE.get(mv) or zdf_play_url(mv)
+        if u:
+            ZDF_MOVIE_CACHE[mv] = u
+            urls.append(u)
+    for mv in [mv for mv in ZDF_MOVIE_CACHE if mv not in set(movies)]:
+        del ZDF_MOVIE_CACHE[mv]         # gone from the sitemap
     print(f"zdf: Filme (sitemap): {len(urls)} videos listed; numbered: 0 seasons, 0 episodes; "
           f"{len(urls)} without number; skipped {n_trailers} trailers (--trailers), "
           f"{len(movies) - len(urls)} without video", file=sys.stderr)
@@ -2500,8 +2518,14 @@ def list_index_urls(a):
     for iu in a.index_urls:
         if len(a.index_urls) > 1:
             print(f"=== index {iu}", file=sys.stderr)
+        if a.state:                     # ZDF /filme: movie page -> play URL cache
+            ZDF_MOVIE_CACHE.clear()
+            ZDF_MOVIE_CACHE.update(a.state.data.get("zdf_movies") or {})
         with CaptureStderr() as cap:
             got = index_play_urls(iu, a.trailers, a.extras, a.variants)
+        if a.state and ZDF_MOVIE_CACHE != (a.state.data.get("zdf_movies") or {}):
+            a.state.data["zdf_movies"] = dict(ZDF_MOVIE_CACHE)
+            a.state.dirty = True
         if a.state and not getattr(a, "dry_run", False) and a.cmd != "list-title":
             a.state.update_series(iu, got)
             for u in got:
@@ -5099,7 +5123,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 75)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 76)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5394,7 +5418,10 @@ if __name__ == "__main__":
 #   fetch its part sitemaps, take every distinct
 #   https://www.zdf.de/filme/<slug>-movie-NNN <loc> (not /video/filme/...,
 #   film series), drop trailer slugs unless --trailers, resolve each like a
-#   movie link; summary "zdf: Filme (sitemap): N videos listed; ...; skipped
+#   movie link, remembered in the state as "zdf_movies" {movie path: play
+#   URL} (also with --dry-run only in memory; dropped when gone from the
+#   sitemap; failures not remembered), so later listings fetch only new
+#   movie pages ("zdf: Filme (sitemap): N movie pages, K known, fetching M"); summary "zdf: Filme (sitemap): N videos listed; ...; skipped
 #   T trailers (--trailers), X without video".
 #   ARD Mediathek series pages, e.g. https://www.ardmediathek.de/serie/
 #   babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1,
