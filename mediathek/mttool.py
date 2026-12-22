@@ -2,6 +2,13 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 78
+#   - .nfo files get <year>, the production year: from the description's
+#     first words ("Spielfilm USA 2024", "Fernsehfilm Deutschland 2005"),
+#     else for ZDF movies the movie page's productionPeriod (e.g. Ghostbusters
+#     - Frozen Empire: 2024). Stored as meta "production_year"; added to
+#     existing .nfo files (with stored data) by the metadata commands.
+#
 # Version 77
 #   - list-title prefixes each name with where the video is (ARD, ZDF,
 #     ARTE) and whose it is if different: ZDF/ARD and ZDF/ARTE for ZDF's
@@ -684,7 +691,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 77
+VERSION = 78
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1256,6 +1263,41 @@ def safe_name(s):
     s = s.replace("/", "-").replace(":", " -")
     s = re.sub(r"[^\w .,()'&+\-]+", "_", s, flags=re.UNICODE).strip(" ._")
     return re.sub(r"\s+", " ", s) or "video"
+
+
+YEAR_DESC_RE = re.compile(
+    r"^\s*(?:Spielfilm|Fernsehfilm|Kinofilm|TV-Film|Film|Dokumentarfilm|Animationsfilm|Kurzfilm|"
+    r"Komödie|Thriller|Drama|Krimi|Western|Tragikomödie|Liebesfilm|Actionfilm|Horrorfilm)"
+    r"\b[^\n.]{0,60}?\b((?:19|20)\d\d)\b", re.I)
+
+
+def production_year(info, url, st=None):
+    """year the film was made: from the description ("Spielfilm USA 2024",
+    "Fernsehfilm Deutschland 2005"), else for ZDF movies the movie page's
+    productionPeriod (https://www.zdf.de/filme/<slug>-movie-NNN); kept in
+    the state's "meta" as "production_year" ("" = none found)"""
+    e = st.ep(url) if st else None
+    meta = (e or {}).get("meta")
+    if meta is not None and "production_year" in meta:
+        return meta["production_year"] or None
+    year = None
+    m = YEAR_DESC_RE.search(info.get("description") or "")
+    if m:
+        year = m.group(1)
+    page = info.get("webpage_url") or url or ""
+    mm = re.search(r"zdf\.de/(?:play|video)/filme/([a-z0-9-]+-movie-\d+)", page)
+    if not year and mm:
+        try:
+            h = re.sub(r'\\+"', '"', http_get(f"{ZDF}/filme/{mm.group(1)}"))
+            y = re.search(r'"productionPeriod"\s*:\s*\{\s*"label"\s*:\s*"\D*((?:19|20)\d\d)', h)
+            year = y.group(1) if y else None
+        except Exception as ex:
+            print(f"warning: no production year for {with_name(url, st)}: {ex}", file=sys.stderr)
+            return None                 # not stored: tried again next time
+    if meta is not None:
+        meta["production_year"] = year or ""
+        st.dirty = True
+    return year
 
 
 def zdf_pseudo_numbers(page):
@@ -3343,6 +3385,10 @@ def nfo_add_url(nfo, url, st=None):
     add = {}
     if "<mediathekurl>" not in text:
         add["mediathekurl"] = url
+    if "<year>" not in text and st and (st.ep(url) or {}).get("meta"):
+        y = production_year(st.ep(url)["meta"], url, st)
+        if y:
+            add["year"] = y
     if len(re.findall(r"</(movie|episodedetails|tvshow)>", text)) != 1:
         return False
     cur = cached_avail(url, st)
@@ -3409,6 +3455,7 @@ def write_metadata(url, a, dest_dir=Path(".")):
 
     root = ET.Element("episodedetails" if is_episode else "movie")
     sub_el(root, "title", (episode_title(title, series) or title) if is_episode else title)
+    sub_el(root, "year", production_year(info, url, st))
     if is_episode:
         sub_el(root, "showtitle", series)
         sub_el(root, "season", season)
@@ -5151,7 +5198,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 77)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 78)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5654,6 +5701,14 @@ if __name__ == "__main__":
 #   of entries without "meta".
 #   The file was named .mediathek_mkv.json before: rename it when found
 #   (not for selfupdate/list-validate), warn and use .mttool.json if both.
+#
+# <year> in every .nfo (after <title>): production_year(): description
+#   start matching YEAR_DESC_RE ("Spielfilm|Fernsehfilm|Kinofilm|...|Krimi
+#   ... <country> 19xx/20xx", up to 60 chars), else for ZDF
+#   /play|video/filme/<slug>-movie-NNN the page https://www.zdf.de/filme/
+#   <slug>-movie-NNN, "productionPeriod":{"label":"2024"}; cached in the
+#   entry's meta "production_year" ("" = none; a failed fetch is not cached);
+#   added in place to existing .nfo without <year> when meta is stored.
 #
 # Server requests: never in parallel (PARALLEL = 1; ZDF answered bursts
 #   with HTTP 429 for minutes). HOST_GAP {"zdf.de": 3}: at least that many
