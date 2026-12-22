@@ -2,6 +2,15 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 79
+#   - Movies (not episodes, not epdata.xml episodes) are named
+#     <name>.<production year>.mkv (Ghostbusters_-_Frozen_Empire.2024.mkv)
+#     when the year is known and the name does not already end with it; the
+#     name without the year counts as an older name (existing files are
+#     renamed like other renames).
+#   - --debug prints "debug: <name> - year 2024 from description|ZDF movie
+#     page|stored" or "debug: <name> - no year found (none)" once per video.
+#
 # Version 78
 #   - .nfo files get <year>, the production year: from the description's
 #     first words ("Spielfilm USA 2024", "Fernsehfilm Deutschland 2005"),
@@ -691,7 +700,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 78
+VERSION = 79
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1276,28 +1285,43 @@ def production_year(info, url, st=None):
     "Fernsehfilm Deutschland 2005"), else for ZDF movies the movie page's
     productionPeriod (https://www.zdf.de/filme/<slug>-movie-NNN); kept in
     the state's "meta" as "production_year" ("" = none found)"""
+    return production_year_src(info, url, st)[0]
+
+
+def production_year_src(info, url, st=None, fetch=True):
+    """(year or None, where from: "description", "ZDF movie page", "none");
+    fetch=False: no page fetch (and nothing stored if it would be needed)"""
     e = st.ep(url) if st else None
     meta = (e or {}).get("meta")
     if meta is not None and "production_year" in meta:
-        return meta["production_year"] or None
-    year = None
+        return meta["production_year"] or None, meta.get("production_year_from") or "stored"
+    if info.get("production_year"):
+        return info["production_year"], info.get("production_year_from") or "stored"
+    year, src = None, "none"
     m = YEAR_DESC_RE.search(info.get("description") or "")
     if m:
-        year = m.group(1)
+        year, src = m.group(1), "description"
     page = info.get("webpage_url") or url or ""
     mm = re.search(r"zdf\.de/(?:play|video)/filme/([a-z0-9-]+-movie-\d+)", page)
+    if not year and mm and not fetch:
+        return None, "not fetched"
     if not year and mm:
         try:
             h = re.sub(r'\\+"', '"', http_get(f"{ZDF}/filme/{mm.group(1)}"))
             y = re.search(r'"productionPeriod"\s*:\s*\{\s*"label"\s*:\s*"\D*((?:19|20)\d\d)', h)
-            year = y.group(1) if y else None
+            if y:
+                year, src = y.group(1), "ZDF movie page"
         except Exception as ex:
             print(f"warning: no production year for {with_name(url, st)}: {ex}", file=sys.stderr)
-            return None                 # not stored: tried again next time
+            return None, "lookup failed"    # not stored: tried again next time
     if meta is not None:
         meta["production_year"] = year or ""
+        meta["production_year_from"] = src
         st.dirty = True
-    return year
+    return year, src
+
+
+YEAR_DEBUGGED = set()
 
 
 def zdf_pseudo_numbers(page):
@@ -2192,6 +2216,7 @@ def info_cmd(a):
 
 
 def info_print(st, a):
+    a.offline = True                    # names: no page fetches
     eps = st.data["episodes"]
     listed = set()
     for v in st.data["series"].values():
@@ -2769,6 +2794,16 @@ def output_stem(info, url, ep=None, a=None, notes=None):
     epd = epdata_for(info, url, a, notes) if not getattr(a, "no_epdata", False) else None
     if epd:
         return epdata_stem(epd[1]), [stem] + legacy
+    if None in (ep or episode_info(info, url))[1:]:
+        # a movie: name.<year>, so scrapers find films with common titles
+        year, src = production_year_src(info, url, getattr(a, "state", None),
+                                        fetch=not getattr(a, "offline", False))
+        if DEBUG and url not in YEAR_DEBUGGED:
+            YEAR_DEBUGGED.add(url)
+            print(f"debug: {stem} - " + (f"year {year} from {src}" if year else f"no year found ({src})"),
+                  file=sys.stderr)
+        if year and not re.search(r"(?<!\d)" + year + r"\W*$", stem):
+            return f"{stem}.{year}", [stem] + legacy
     return stem, legacy
 
 
@@ -5198,7 +5233,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 78)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 79)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5709,6 +5744,12 @@ if __name__ == "__main__":
 #   <slug>-movie-NNN, "productionPeriod":{"label":"2024"}; cached in the
 #   entry's meta "production_year" ("" = none; a failed fetch is not cached);
 #   added in place to existing .nfo without <year> when meta is stored.
+#   Movies (Mediathek name without season/episode, no epdata match) are
+#   named "<name>.<year>" when a year is known and the name does not
+#   already end with it; "<name>" is then an older name. Meta also keeps
+#   "production_year_from" (description / ZDF movie page / none); --debug:
+#   "debug: <name> - year Y from <from>" or "... - no year found (<from>)",
+#   once per URL and run.
 #
 # Server requests: never in parallel (PARALLEL = 1; ZDF answered bursts
 #   with HTTP 429 for minutes). HOST_GAP {"zdf.de": 3}: at least that many
