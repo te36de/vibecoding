@@ -1,0 +1,617 @@
+PROMPTS TO REPRODUCE THIS SCRIPT (version 85)
+----------------------------------------------------------------------------
+MAINTENANCE RULE: whenever a new version of this script is generated,
+  1. increase VERSION and add an entry at the top of
+     mttool.changelog.txt,
+  2. update this prompt list (mttool.prompt.txt) so that it, given alone
+     to an assistant, reproduces the new version (merge new requirements into the prompts,
+     do not just append a history of fixes).
+
+Prompt 1:
+  Write a Python 3 program "mttool.py" (formerly mediathek_mkv.py; a
+  state file .mediathek_mkv.json found in the current directory is renamed
+  to .mttool.json, warning if both exist) using only the standard
+  library plus the command line tools yt-dlp and ffmpeg (no other packages).
+  First CLI argument is a command; no argument prints the usage:
+    info [--refresh] [--update]
+                              status of the series of this directory, from
+                              the state file; index pages only from
+                              00from.txt (no URL argument). No state file:
+                              list all pages and store all .nfo data
+                              (yt-dlp META_FIELDS subset as "meta",
+                              availability() as "avail"; one at a time,
+                              saved every 20), also for older state files
+                              whose listed, not expired entries lack it.
+                              --refresh: list again (new/removed/expired
+                              handling as for list-download*), fetch data
+                              only for videos without. --update: all "new"
+                              -> "current" (logged). Output: each page's
+                              stored summary line, a counts line (known,
+                              listed now, new/current/expired, ignored,
+                              numbered/without number, downloaded/.nfo),
+                              then sections "new", "expiring within 48
+                              hours" (end date <= now+48h, local time
+                              first, sorted; marks "end date passed" and
+                              "not listed anymore"), "expired but
+                              downloaded", "untracked" (*.mkv no entry
+                              knows), lines "<name> [mkv:downloaded|-
+                              nfo:written|- images:N|-]"; name = the file
+                              stem or the name it would get.
+    list INDEX_URL            print the play URLs of an ARD/ZDF/ARTE index page
+    list-title INDEX_URL      print the file names list-download would
+                              create, each prefixed by source_label()
+                              padded to 8 ("ARD", "ZDF", "ARTE",
+                              "ZDF/ARD", "ZDF/ARTE", "ARD/ZDF" ...;
+                              --url: "<label> name TAB video URL"),
+                              using only yt-dlp metadata
+                              (--print with title/series/season/episode,
+                              one at a time; stored "meta" if known);
+                              note on stderr if a file exists or would be
+                              renamed
+    list-download INDEX_URL   download all of them (accepts the same
+                              download options as download, except -o and
+                              --info-json)
+    list-validate             run "list" on stored test pages, compare
+    download [URL]            download URL, without URL read URLs line by
+                              line from stdin (skip blank and # lines);
+                              URL or a stdin line not starting with
+                              http(s):// is a file name (.mkv, .nfo or no
+                              extension; also for download-metadata and
+                              download-all): URL(s) from the state file
+                              (file/nfo name, else .id base name: all of
+                              them, with a note, else the name a not yet
+                              downloaded entry with "meta" would get), else <mediathekurl> of
+                              that .nfo / NAME.nfo; else "error: NAME:
+                              neither a URL nor a file name known …",
+                              skipped (exit 1 if nothing is left)
+  Multi-downloads continue after failures, print a summary, exit 1 if any
+  failed. Must also work on Windows: call yt-dlp with --encoding utf-8 and
+  read its output as UTF-8, set stdout/stderr errors="backslashreplace".
+    download-metadata [URL]   (URLs from stdin without URL) and
+    --quiet-skip              (download and metadata commands): hold
+                              back each "=== [n] URL" line and print it
+                              only before the first other output for that
+                              video; drop "skip: ..." lines; the final
+                              "=== N ok" line adds "(K skipped quietly)".
+    Subtitle times: subtract TTML ebuttm:documentStartOfProgramme (e.g.
+                              10:00:00:00); then offset = the whole-hour
+                              value (from the cues' floor hours, or 0)
+                              under which most cues lie in -1 s .. video
+                              end + 60 s; if better than 0 subtract it and
+                              drop cues still outside -1 s .. video end
+                              (strays before the programme start, credits
+                              after the video's end) (note).
+    fix-subs [--dry-run]: MKV names from stdin (raw bytes, os.fsdecode,
+                              any encoding); print OK / NEEDFIX (dry run)
+                              / FIXED <name> (name bytes as given), errors
+                              as ERROR <name>: ... on stderr. Video
+                              duration from ffprobe (stream DURATION tag);
+                              a file needs fixing if any subtitle packet
+                              starts after video end + 60 s; offset per
+                              track as above from all its packet times;
+                              ffmpeg -map 0 -c copy -bsf:<i> "setts=ts=
+                              PTS-<off>/TB,noise=drop=lt(pts\,-1/tb)+
+                              gt(pts*tb\,<video end>)" (no text round trip:
+                              ffmpeg's ASS writer clips times at
+                              9:59:59.99), dispositions per stream kept,
+                              into .fixsubs.<name>; check the new
+                              duration (<= video + 120 s), keep mode/owner, os.replace over
+                              the original (atomic).
+    list-* commands: INDEX_URL... optional (several pages of one series),
+                              default all non-comment lines of 00from.txt
+                              in the current directory (first word each).
+                              Each page listed in turn ("=== index URL"
+                              when several), videos combined in that order,
+                              each video id once ("=== N videos from K
+                              index pages"); the state keeps each page's
+                              list; the first page is the series page for
+                              tvshow.nfo. A single video URL (ARD /video/,
+                              ZDF /play|video/a/b/c, ARTE /videos/<pid>)
+                              lists just itself; a non-http(s) entry stops
+                              with an error naming it.
+    ignore URL|NAME           URL (entry created if unknown) or file name
+                              (.mkv/.nfo optional; matching file/nfo, else
+                              base; several videos -> error asking for the
+                              .id name or URL). Files present (own_files
+                              of its name + its .nfo): list, ask y/N,
+                              delete or leave untracked. Drop file/nfo/
+                              downloaded/metadata, set "ignored", log.
+                              Ignored URLs are dropped silently from all
+                              download/metadata/list-title runs and do not
+                              count for same-name groups. If its files are
+                              gone and exactly one other non-ignored entry
+                              of the same base remains, named <base>.id*,
+                              and no plain <base> files exist: rename its
+                              files to <base>... and update the entry.
+    purge NAME [--dry-run] [--yes]: NAME without .mkv; delete every file
+                              NAME + "." or "-" ... whose longest MKV-name
+                              prefix is NAME or NAME.id* (or none), remove
+                              state entries with base NAME or file/nfo
+                              NAME(.id*).mkv/.nfo, log "purged" (log kept);
+                              list first, ask y/N unless --yes.
+    <mediathekurl>URL</mediathekurl> in every .nfo written (the URL as
+                              listed/given); metadata commands add it to
+                              existing .nfo of known URLs in place (before
+                              the closing root tag, nothing else changed;
+                              not for .nfo shared by several URLs or with
+                              several root blocks). Likewise availability
+                              (ISO times as given; the tags are replaced
+                              when they differ from the stored/fetched
+                              ones): <mediathekfrom>, <mediathekuntil>,
+                              ARD <mediathekbroadcast>,
+                              <mediathekloginonlyuntil>.
+                              ARD pages/ard/item/<id>: widgets[0]
+                              broadcastedOn (broadcast), availableTo,
+                              loginOnlyUntil; from = the entry's "added"
+                              as UTC (ARD has no online-since date; meta
+                              broadcastedOnDateTime is an older
+                              broadcast). Stored with "avail_v": 3; v1
+                              or an empty v2 "avail" is fetched again; a
+                              failed lookup is not stored. All page
+                              fetches retry on HTTP 429/503 (Retry-After
+                              or 5*2^n s, max 120 s, 6 tries; per-host
+                              pause shared by threads). ZDF video page:
+                              "uploadDate" (else editorialDate), "expires"
+                              (else endDate); ARTE player config
+                              data.attributes.rights begin/end.
+    download-all [URL]        download (URL or URLs from stdin, same
+                              options, no -o), then download-metadata for
+                              all these URLs (existing .nfo are skipped).
+    list-download-all INDEX_URL: list-download (same options), then
+                              list-download-metadata for just the episodes
+                              this run actually downloaded (with
+                              --dry-run: those it would download); print
+                              "no new episodes" if none.
+    list-download-metadata INDEX_URL: no video, write Kodi files next to
+                              where download puts the MKV (same name):
+                              from "yt-dlp --print" of id, title,
+                              description, series, season/episode numbers,
+                              timestamp/upload_date, duration, thumbnails,
+                              age_limit. Episodes (season and episode known,
+                              same fallbacks as for file names): <name>.nfo
+                              as <episodedetails> (title = cleaned episode
+                              title, showtitle, season, episode, plot,
+                              runtime in minutes, mpaa "FSK N", aired,
+                              studio ZDF/ARD/ARTE, uniqueid) and
+                              <name>-thumb.jpg; tvshow.nfo, fanart.*,
+                              poster.* in the folder only if missing.
+                              Movies: <movie> nfo (premiered instead of
+                              aired), <name>-poster.*, <name>-fanart.*.
+                              Images: largest 16:9 and largest portrait-like
+                              (width/height or ZDF ?layout=WxH), keep JPEG
+                              and PNG, convert others with ffmpeg to JPEG.
+                              Retry truncated/timed-out/5xx image downloads
+                              (4 tries; the warning names the target file).
+                              Download images before writing the
+                              .nfo; if one still fails, remove this video's
+                              images, write nothing, count it as failed (and
+                              don't record it in the state file) so the next
+                              run retries; HTTP 4xx images only a warning.
+                              Skip existing .nfo unless --force; --dry-run.
+                              Series level (once per run, after the first
+                              episode): tvshow.nfo (title, plot, studio),
+                              fanart.*, poster.* from the series page: the
+                              index URL, --series-url, or found from the
+                              episode (ZDF /play/serien/<s>/ -> /serien/<s>;
+                              ARD: first /serie/<show>/staffel-N/... link
+                              on the episode page; ARTE: the RC on the
+                              episode page whose playlist contains it).
+                              Plot: longer of meta description and
+                              og:description (ARTE: player API
+                              description); title: og:title without
+                              " - Staffel N"/"... jetzt streamen". Images:
+                              ZDF og:image asset name, largest 16:9 layout
+                              found in the page, poster ~1152x1296 if it
+                              exists (HEAD) else largest portrait layout;
+                              ARD og:image /img?url=<image service> with
+                              w=1920; ARTE og:image. Fall back to episode
+                              images. Write if missing, with --force, or
+                              when tvshow.nfo is ours without <plot>. A
+                              failed series image counts as failed and
+                              removes a tvshow.nfo written in this run.
+    mtvdl-convert FILE.mp4 ...  convert mtv_dl downloads for Kodi; reject
+                              arguments that are not plain file names in
+                              the current directory. Per X.mp4 use X.srt,
+                              X.xml/X.ttml (EBU-TT-D: converted with the
+                              TTML parser into a coloured ASS track before
+                              the SRT; SRT generated from it if no X.srt)
+                              and X.nfo if present (warn otherwise). The
+                              mtv_dl .nfo is a <movie> (uniqueid
+                              type=hash, title, tagline = MediathekView
+                              topic, plot, studio, aired, country). Title
+                              from the .nfo, else from the file name
+                              ("2024-06-06 19_40_00 Das Haus am Hang (1_6)"
+                              -> "Das Haus am Hang (1/6)"). Rules (expected
+                              to grow): "(k/M)" -> episode k, "(S01/E09)"
+                              -> S01E09, "Staffel N" -> season, season
+                              default 1; if the title starts with the
+                              current directory's name ($PWD if it is the
+                              same directory, else the physical one;
+                              without a trailing year: "Ostfriesenkrimis.
+                              2017", "(2017)", "_2017" -> Ostfriesenkrimis;
+                              note on stderr if neither the title starts
+                              with it nor the series found equals it; compared on
+                              lower-case letters/digits only), that name
+                              ("_" -> " ") is the series and the rest the
+                              episode title ("Diese Drombuschs-Der falsche
+                              Weg (S04_E04)-0927145264" in Diese_Drombuschs
+                              -> Diese_Drombuschs.S04E04.Der_falsche_Weg;
+                              strip a trailing "-<6+ digits>" id from file
+                              names); else "Series - Episode title" splits,
+                              (if still no episode: "Folge N" (also
+                              "Folge: N", "Folge #N") in the title
+                              or at the start of the plot, optionally after
+                              a rerun marker "WH", "Wdh.", "Wiederholung:"
+                              -> S01ENNNN with
+                              four digits when no season is given; if a
+                              series is recognised but no number exists:
+                              Series.YYYY-MM-DD.Title with the broadcast
+                              date, .nfo without season/episode),
+                              else tagline is the series unless it contains
+                              " - " (a category). Output .out/
+                              Series.SxxEyy[.Episode_title].conv.mkv (the
+                              ".conv" keeps download & co. from treating
+                              the episode as present; .nfo likewise
+                              .conv.nfo): ffmpeg
+                              -map 0:v -map 0:a + SRT, copy, -c:s srt,
+                              -sub_charenc CP1252 if the SRT is not UTF-8,
+                              language=deu on the SRT and on audio streams
+                              without language; and .out/<same>.nfo as
+                              <episodedetails> (title = episode title or
+                              "Folge k", showtitle, season, episode, plot,
+                              year from "(YYYY)"/"Fernsehfilm ... YYYY" in
+                              the plot, aired date, studio, uniqueid with
+                              the original type; an XML comment keeps
+                              the full aired time and the geo "country"
+                              of mtv_dl, which Kodi has no field for),
+                              .out/tvshow.nfo if
+                              missing (a category tagline as <genre>).
+                              Skip existing .mkv; never touch
+                              sources; write via a temp name; --dry-run.
+    selfupdate [--yes]        fetch https://raw.githubusercontent.com/te36de/
+                              vibecoding/main/mediathek/mttool.py,
+                              compare its VERSION with the running one,
+                              print "ok" if not newer; else print the
+                              entries of the newer versions from
+                              mttool.changelog.txt (same URL directory;
+                              a note if it cannot be fetched), check
+                              that the file compiles, ask y/N (no terminal:
+                              require --yes), keep the old file as
+                              <name>.v<old version> and atomically replace
+                              the running script (keeping its permissions).
+
+Prompt 2 (list):
+  ZDF index pages, e.g. https://www.zdf.de/james-bond-filme-collection-100
+  (movies) and https://www.zdf.de/serien/ludwig-moerderische-raetsel-100,
+  https://www.zdf.de/serien/doppelhaushaelfte-102 (series). Take direct
+  /video/<section>/<parent>/<slug> and /play/... links from the raw HTML
+  (also inside escaped Next.js JSON) and output them as
+  https://www.zdf.de/play/...; skip slugs starting with "trailer" unless
+  --trailers. For /filme/<slug>-movie-NNN links without a direct link,
+  fetch the movie page and build the play URL from heroVideo.canonical
+  (fallback: tracking target_url). Series pages (/serien/): read the season
+  numbers from "vodSeasons" ("number":N,"title":..,"countEpisodes") and
+  fetch <page>?staffel=N for every season; check every video page for its
+  "episodeInfo" (seasonNumber/episodeNumber, located after
+  "canonical":"<slug>"), keep only numbered episodes (others need
+  --extras), sort by season/episode. Fetch pages one at a time.
+  https://www.zdf.de/filme itself has no links in its HTML (rows come from
+  api.zdf.de in the browser): read https://www.zdf.de/mediathek-sitemap.xml,
+  fetch its part sitemaps, take every distinct
+  https://www.zdf.de/filme/<slug>-movie-NNN <loc> (not /video/filme/...,
+  film series), drop trailer slugs unless --trailers, resolve each like a
+  movie link, remembered in the state as "zdf_movies" {movie path: play
+  URL} (also with --dry-run only in memory; dropped when gone from the
+  sitemap; failures not remembered), so later listings fetch only new
+  movie pages ("zdf: Filme (sitemap): N movie pages, K known, fetching M"); summary "zdf: Filme (sitemap): N videos listed; ...; skipped
+  T trailers (--trailers), X without video".
+  ARD Mediathek series pages, e.g. https://www.ardmediathek.de/serie/
+  babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1,
+  or short show URLs like https://www.ardmediathek.de/inallerfreundschaft
+  (use the first /serie/<show>/staffel-N/<id>/ link on that page, the "Zu
+  den Staffeln" link): get https://api.ardmediathek.de/page-gateway/pages/
+  ard/grouping/<id>?seasoned=true&embedded=true; its widgets with
+  compilationType itemsOfSeason ("Staffel N", "Staffel N mit
+  Audiodeskription") and itemsOfShow (everything, incl. extras) hold
+  teasers (id, longTitle "Folge 1131: Titel (S29/E01)", coreAssetType
+  EPISODE/SECTION/EXTRA_TRAILER/EXTRA_*, links.target.partner); fetch the
+  remaining pages via the widget's links.self.href with pageNumber and
+  pageSize=200. Build /video/<show>/<slug of longTitle>/<partner>/<id>,
+  numbers from "(Sxx/Eyy)"; EXTRA_TRAILER only with --trailers, other
+  EXTRA_* only with --extras; versions only with --variants: AD season
+  widgets ("Staffel N mit Audiodeskription"), or titles with (mit)
+  Audiodeskription, (mit) Gebärdensprache, Originalversion, OmU,
+  Hörfassung, (in) klare(r)/leichte(r)/einfache(r) Sprache, mit ...
+  Untertiteln as a separate part of the title only: in brackets, or split
+  off by - | : · at its start or end, any case/spacing ("Klare Sprache
+  beim Mord" is an episode); in slugs only at the end. The same rule for
+  trailers by title (ARTE: Trailer/Teaser/Bande-annonce); slugs only
+  "trailer-..." 
+  with --variants; list an episode with identical (Sxx/Eyy) and title only
+  once. Original versions (widget "Staffel N Originalversion" or title
+  "... - (Originalversion)", coreAssetType EXTRA_BONUS_CONTENT) are not
+  listed (only with --variants): download of an ARD episode looks up its
+  OV (pages/ard/item/<id> -> show.id = grouping id; OV teaser with the
+  same title minus the OV marker, else the unique same (Sxx/Eyy)), takes
+  the OV's lowest HLS variant with audio (same AAC in all variants), checks
+  its duration (+-2 s), and muxes only its audio as the first, default
+  track, language --ov-lang (default eng, ARD only says "ov"; a given
+  --ov-lang is stored in the state file as "settings": {"ov_lang"} and used
+  when a later command has none; not stored with --dry-run), title
+  "English (Originalversion)"; --no-ov disables it; failures only warn. Must find all 1155 episodes of In aller Freundschaft.
+  ARD collections /sammlung/<slug>/<id>: pages/ard/editorial/<id>?embedded=
+  true, its widgets paged like above (the API gives 100 per page; video id
+  = teaser links.target.urlId/id, as collection teaser ids can be
+  "<collection id>:<n>", for series too; teasers of type "compilation"
+  (target href .../pages/ard/compilation|editorial/<id>) are other
+  collections: list their videos instead, recursively, each once); show
+  slug from each teaser's show.title; ignore coreAssetType there (real
+  episodes are typed as bonus content), skip only versions and trailers by
+  title; no SxxEyy: keep ARD's order. Summary line: "<title>: N videos
+  listed; numbered: S seasons, E episodes; X without number; skipped ...". Titles with "Pen&Paper"/"Pen &
+  Paper" (any case/spacing) count as extras (--extras), in series and
+  collections; "(Fassung ab 16)" is no version.
+  If the API fails, fall back to the older method (also skipping entries
+  whose yt-dlp title is a version):
+  combine "yt-dlp --flat-playlist -J URL" with the
+  /video/<show>/<slug>/<channel>/<id> links of the page and of all its
+  season pages (/serie/<show>/staffel-N/<id>/N, same show only), since
+  yt-dlp misses specials. Deduplicate by the video id (last path
+  component). Episode numbers from the slug (-sNN-eNN, else from the
+  yt-dlp entry), sort by them, then specials (no number). Slugs ending in
+  -audiodeskription, -mit-gebaerdensprache etc. are separate versions on
+  ARD: only with --variants; trailers only with --trailers. Print a summary
+  of what was found and skipped to stderr.
+  ARTE collections, e.g. https://www.arte.tv/de/videos/RC-028051/mix-tape/
+  and https://www.arte.tv/de/videos/RC-027513/twin-peaks/: the page HTML
+  only holds the first season, so use the player API
+  https://api.arte.tv/api/player/v2/playlist/<lang>/<RC> (data.attributes:
+  metadata.title, metadata.config.nextPage, items[].providerId/title/
+  link.url). Take the RC-NNNNNN ids linked from the page; those whose
+  items share the 6-digit programme series number with the main
+  collection, or whose title starts with the main title without
+  " - Staffel N", are season sub-collections (others are recommendations,
+  e.g. "Westend Girl"). Order collections by RC number, items by the
+  "(k/M)" in their title, deduplicate by programme id, skip trailers
+  unless --trailers.
+  ZDF and ARTE print the same summary line as ARD (stderr): "zdf: <title>:
+  N videos listed; numbered: S seasons, E episodes; X without number;
+  skipped T trailers (--trailers), X extras (--extras)" (ZDF title: og:title
+  without " - ZDF..."/" - Staffel N"; ARTE: title without " - Staffel N",
+  numbered = "(k/M)" titles, season from "Staffel N" else collection order,
+  only trailers skipped, then "; sub-collections: <title> [count], ...").
+
+Prompt 3 (list-validate):
+  Store a table VALIDATE {index_url: [expected play URLs]} in the script
+  (the 25 James Bond movies, 6 Ludwig episodes, 43 Doppelhaushaelfte
+  episodes, Babylon Berlin: 49 episodes; In aller Freundschaft as a number:
+  at least 1155 episodes), run list on each,
+  (ARTE: Mix Tape 8, Beforeigners 12, Twin Peaks 48), compare as sets of
+  video ids (ARTE programme id, else last URL path component; report missing,
+  extra, duplicates), --print-current prints the current results as a new
+  table.
+
+Prompt 4 (download: formats):
+  Run "yt-dlp -J" (or use --info-json FILE), analyse the formats and
+  download each chosen format separately with
+  "yt-dlp --load-info-json info.json -f ID". Video: highest resolution,
+  even if only available with muxed audio (ZDF 4K is a progressive HEVC
+  mp4) -- then only its video stream is used; ties:
+  codec (HEVC = vcodec hev1/hvc1/hevc/h265/dvh1/dvhe, before H.264 =
+  avc1/avc3/h264, before AV1, VP9; --prefer-codec, default hevc, moves a
+  family or prefix to the front), fps, video-only, language_preference,
+  bitrate;
+  --max-height N limits the resolution; --720p: at most 1280x720 (width
+  and height), avc1 preferred unless --prefer-codec is given, max-height
+  720 unless --max-height is given; nothing fits: the smallest, warning. Audio: every distinct track
+  (key: language + track name; the name is the HLS rendition name in the
+  format_id, e.g. hls-audio0-TV_Ton-11, VOA-STA-audio_0-Deutsch__
+  Audiodeskription_, because ARTE puts the same format_note on all tracks),
+  one copy each, preferring the copy from the same HLS master as the video.
+  Classify: audio description (Audiodeskription|audio desc|AD), original
+  (Original|OV|OmU), German, other. Order: original language, German,
+  other languages alphabetically; within one language the plain track
+  before AD. If no audio-only formats exist use the muxed audio.
+
+Prompt 5 (download: subtitles):
+  Per subtitle language (order like audio: original language first, then
+  German, then others; plain before SDH/forced) create an ASS and an SRT
+  track. Download subtitles through yt-dlp (--skip-download --write-subs
+  --sub-langs ^key$ --sub-format ext) because ARTE serves them as HLS
+  playlists. Parse them yourself (ffmpeg cannot read VTT with STYLE
+  blocks): EBU-TT-D/TTML (ZDF: styles textYellow etc., regions top/bottom,
+  textAlign, cellResolution/fontSize, several colours per cue, <br/>) and
+  WebVTT (STYLE ::cue(.class){color:..}, <c.class.bg_black>, <i>,
+  entities, align:/line: settings, X-TIMESTAMP-MAP header, repeated cues
+  from merged segments) and SRT. Preference TTML > VTT > SRT. Write ASS
+  1920x1080, Verdana, size from cellResolution, BorderStyle 3 with
+  semi-transparent black box (like ZDF), per-span \c colours, \i,
+  \an for position; write SRT as plain text (only <i>). Skip subtitles
+  without cues with a warning. Detect SDH (hoh|sdh|cc|sme|acc,
+  Hoergeschaedigte) and forced (forced|erzwungen); track titles like
+  "Deutsch SDH (ASS)", add the subtitle key when a language has several
+  plain tracks.
+
+Prompt 6 (download: muxing and files):
+  Mux with "ffmpeg -c copy" into MKV: video, audio tracks, subtitle tracks
+  in the above order, language tags, titles; first audio track default,
+  AD visual_impaired, SDH hearing_impaired, forced forced. Default subtitle:
+  the forced ASS in the language of the default audio track, else the
+  German forced ASS. Work in a temp dir under ./.tmp/ (next to the output),
+  move the MKV into place only after a successful mux, remove .tmp when
+  empty, --keep keeps it, --dry-run only prints the plan. Echo every
+  external command with a leading "+". Output name: title with " - " ->
+  "." and spaces -> "_" (":" counts as " - ", other unsafe characters ->
+  "_"; " | ", " · ", " • ", " – ", " — " count as " - "); series
+  episodes as Series.SxxEyy.Episode_Title.mkv using
+  season_number/episode_number from yt-dlp or, for ZDF /serien/ URLs, the
+  episodeInfo of the episode page, for ARD the -sNN-eNN in the URL slug,
+  for ARTE the title "Series - Staffel N (k/M)" or "Series (k/M)" (if
+  yt-dlp's title is only the episode name, take metadata.title from
+  https://api.arte.tv/api/player/v2/config/<lang>/<programme id>)
+  (series name from yt-dlp or the URL: ZDF /serien/<name>-NNN/, ARD
+  /video/<show>/). ZDF /play|video/filme/... and /play|video/serien/
+  collection-index-page-... videos are never episodes (yt-dlp's numbers
+  there are ZDF's year + running number). Remove from the episode title what the name already
+  says (series name only as a separate part, "Folge N", "Staffel N",
+  "Episode N", "Season N",
+  "S01E02", "(3/8)" and the separators around them); if nothing is left,
+  name the file just Series.SxxEyy.mkv. Before downloading skip if the
+  result exists; if it exists under an older name (plain title, the
+  underscore name without SxxEyy, or SxxEyy with the uncleaned title)
+  rename it and skip.
+  -o OUT.mkv sets the name explicitly (single download only).
+
+Prompt 6b (local state):
+  Keep .mttool.json (JSON, current directory, written atomically
+  via temp file + rename, saved after each episode; an unreadable file is
+  kept as .bad and a new one started): "series" {index URL: {"episodes":
+  [video keys], "updated"}}, "episodes" {video key: {"url", "file" (MKV
+  name), "nfo", "is_episode", "downloaded", "metadata"}}, "log" [{"time",
+  "event", ...}]. list-download and list-download-metadata record the
+  episode list of the index URL and log "series added" the first time,
+  then "episode added" / "episode removed" (with the file name if known)
+  for every change, also printed. Log "downloaded", "metadata" (an .nfo
+  written) and "renamed" (older file name). download, list-download,
+  download-metadata, list-download-metadata: if the state knows the file
+  (.nfo) of an episode and it exists, skip without yt-dlp (metadata: and
+  tvshow.nfo exists for episodes); if it was downloaded/written before but
+  is gone, warn "seemingly deleted" and do not fetch it again. list-title
+  prints known names without yt-dlp. --refresh ignores the state. Not in
+  --dry-run.
+  Every entry also stores the .nfo data: "meta" (yt-dlp fields id, title,
+  description, series, season/episode number, timestamp, upload/release
+  date, duration, thumbnail(s) trimmed to url/width/height/id/preference,
+  webpage_url, channel, extractor_key, age_limit, display_id; "meta_time")
+  and "avail" (availability dates, {} if none), from downloads (yt-dlp -J),
+  info and the metadata commands; .nfo files are built from it (yt-dlp only
+  if missing or with --refresh/--force), list-title names come from it.
+  "status": a video never seen before gets "new" (and "added"); entries
+  without status (older files) count as "current"; only info --update
+  moves new -> current. After listing (not list-title, not --dry-run),
+  every not ignored, not expired video that was in some stored page list
+  (or flagged "unlisted") but in none now: end date (avail mediathekuntil)
+  passed -> "expired" ("expired" time, log, "expired: NAME (as
+  scheduled, …)"); else yt-dlp --print id: found -> keep, flag "unlisted"
+  (cleared when listed again), print "diagnostic: NAME: not listed anymore
+  (available until …|no end date known), but yt-dlp still finds it";
+  not found -> "expired" with the error as diagnostic. Series entries keep
+  the listing's summary line ("summary", stderr captured while listing).
+  Entries keep "list_title", the title the index page listed (ARD teaser
+  title or, without the API, yt-dlp's flat-playlist title; ARTE playlist
+  title; ZDF none); messages name a video "<file or title> (URL)" with
+  it, or the stored yt-dlp title: "=== [n] URL (title)" headers, info
+  fetch warnings (last line of yt-dlp's error without "ERROR: [Extractor]
+  <id>: " and "(caused by ...)"), expiry diagnostics, info names
+  of entries without "meta".
+  The file was named .mediathek_mkv.json before: rename it when found
+  (not for selfupdate/list-validate), warn and use .mttool.json if both.
+
+<year> in every .nfo (after <title>): production_year(): description
+  start matching YEAR_DESC_RE ("Spielfilm|Fernsehfilm|Kinofilm|...|Krimi
+  ... <country> 19xx/20xx", up to 60 chars), else for ZDF
+  /play|video/filme/<slug>-movie-NNN the page https://www.zdf.de/filme/
+  <slug>-movie-NNN, "productionPeriod":{"label":"2024"}; cached in the
+  entry's meta "production_year" ("" = none; a failed fetch is not cached);
+  added in place to existing .nfo without <year> when meta is stored.
+  Movies (Mediathek name without season/episode, no epdata match) are
+  named "<name>.<year>" when a year is known and the name does not
+  already end with it; "<name>" is then an older name. Meta also keeps
+  "production_year_from" (description / ZDF movie page / none); --debug:
+  "debug: <name> - year Y from <from>" or "... - no year found (<from>)",
+  once per URL and run. A movie title ending in "(19xx|20xx)" gives the
+  note "note: 'T' (URL): title ends in (Y), probably a series episode
+  (series not recognized)" (list-title notes, else only with --debug).
+
+Server requests: never in parallel (PARALLEL = 1; ZDF answered bursts
+  with HTTP 429 for minutes). HOST_GAP {"zdf.de": 1}: at least that many
+  seconds between two requests (pages, images, HEAD, yt-dlp runs) to such
+  a host, and yt-dlp gets --sleep-requests 1 (YTDLP_SLEEP) for its
+  URLs. Every
+  request goes through throttle(url, how); --debug (anywhere on the
+  command line, removed before argparse; also listed in --help) prints
+  "debug YYYY-MM-DD HH:MM:SS.mmm <http|http (image)|http HEAD|yt-dlp>:
+  URL" to stderr (for yt-dlp --load-info-json runs: the info's
+  webpage_url).
+
+Prompt 6c (epdata.xml series names):
+  epdata.xml (default /usr/local/claude/etc/epdata.xml, --epdata FILE,
+  --no-epdata; Latin-1 as its header says, UTF-8 accepted; tags are series
+  names with _ for spaces; <episodes episode= title= airdate= [titlepart=
+  titleyear= season= seasonepisode= team= director= author=]>). If the
+  Mediathek's series name or the current directory name (without a
+  trailing year) is a series there, name downloads and .nfo
+  F<number>.<title>.<SssEee>:
+  - number: episode ids starting with a digit: at least 4 digits plus
+    their letters (184a -> F0184a); other ids (u3, s2e168a): the number of
+    the numbered episode aired last before it + a, b, c ... (Polizeiruf u3
+    -> F0082a, Tatort s2e168a -> F0168a); never reuse a number.
+  - title: epdata title, titlepart 1/2 as " Teil 1", other titleparts
+    appended; in file names everything but letters, digits and ,!'+&()°
+    becomes _, runs of _ one _ (as tconvert.py).
+  - SssEee as TheTVDB: season/seasonepisode if given, else S<airdate
+    year>E<n-th numbered episode of that year by airdate (ties: number)>;
+    Polizeiruf 110 (EPDATA_ORDINAL_SEASONS) uses S<n-th year with
+    episodes> two-digit; ids not starting with a digit get S00E<n-th of
+    them by airdate>; no airdate: no SssEee. Airdates may be free text
+    like "24. März 2008 (Das Erste) 13. Jan. 2008 (SF)": first date.
+  - matching: drop "Series: " / "Series (20) – " / "Series 82) – " prefix
+    (the number narrows ties by episode id) or " – Series" suffix (any of
+    : - – |), "(1)", "(1/2)", "Teil 1" (part),
+    "(2023)" (year); compare letters/digits only with & = und and 1-12 as
+    words (4 Finger = Vier Finger); epdata "X - Teil 1" counts as X; else
+    a unique close match (difflib 0.85, keys differing in length by at
+    most 3: "Making-of: X" is not X); several hits: narrow by part,
+    year, "Film ... 2006" in the plot (or a year later), air date = the
+    Mediathek date, team surnames in the plot. Versions (klarer Sprache,
+    leichte Sprache, Hörfassung, Audiodeskription, mit ... Untertiteln,
+    Originalversion, OmU) and non-matches keep the Mediathek name (note).
+  - EPDATA_MIN_MINUTES (Polizeiruf 110: 42): when listing ARD (teaser
+    duration), videos of such a series (show title, page title or directory
+    name) shorter than that: not in epdata.xml -> drop silently (count in
+    the summary "N short videos not in epdata.xml"); in epdata.xml ->
+    warning with title, F number, URL and minutes.
+  - notes "no such title in epdata.xml" contain the URL; list-title
+    collects them per video and prints them right before its name.
+  - .nfo: episodedetails with title (epdata), showtitle, season, episode,
+    aired (epdata), originaltitle (Mediathek title), premiered (Mediathek
+    date), director, credits (authors), uniqueid type epdata, plus all
+    usual fields; tvshow.nfo for the series.
+  - epdata-rename [--dry-run] [--series]: for *.mkv in the current
+    directory not yet named F<digits>, match by its .nfo title and plot
+    (else the file name), rename the MKV and all files starting with its
+    name + "." or "-" (longest MKV name wins), keep files whose new name
+    exists, rewrite the .nfo as episode (keeping all fields; update every
+    state entry with that file, several URLs can share one); repair state
+    entries whose file is gone but appears as "old" in a "renamed" log
+    event (follow chains, only if the new file exists); after the
+    summary line list every unchanged file with the reason; update file/
+    nfo/is_episode in .mttool.json and log "renamed", write a
+    tvshow.nfo with title and the most common studio if missing.
+
+Prompt 6d (same name, several videos):
+  Record yt-dlp's "id" and the computed name without .mkv ("base") per URL
+  in .mttool.json (download and metadata). If other URLs have the
+  same base (or point to <base>.mkv / <base>.id*): name every one of them
+  <base>.id<id> (id: non-word characters -> _), for .mkv, .nfo, -thumb ...
+  alike. Files already named <base>.* (not .id*, not belonging to a longer
+  MKV name) belong to the URL whose "downloaded" log event names
+  <base>.mkv (else the only entry pointing to it): rename them to that
+  URL's id (ask yt-dlp --print id if not recorded), log "renamed"; other
+  entries that only pointed to <base>.mkv lose file/nfo/downloaded so they
+  get their own download. The owner's "downloaded" event may name an older
+  file name: follow "renamed" events (old -> file). No plain <base>.* may
+  stay: target exists -> <base>.id<id>.dup<rest> (dup2 ...), owner unknown
+  -> <base>.id-unknown<rest>. Entries named <base>.id* while plain <base>.*
+  files exist are not skipped as known. After download_many, run the
+  metadata for all URLs involved in such a name clash (.nfo/images under
+  their .id names). Entries sharing one file are not skipped as
+  known (download and metadata) so this sorts them out. A URL alone again
+  keeps its .id name. epdata-rename keeps a .id<id> ending. --dry-run only
+  prints "would rename".
+
+Prompt 7:
+  Keep the changelog (numeric versions, newest first, "Version N" lines) in
+  mttool.changelog.txt and this prompt list in mttool.prompt.txt, next to
+  the script on GitHub, not in the script (its header only names the two
+  files); update both in the same commit as every new version.
