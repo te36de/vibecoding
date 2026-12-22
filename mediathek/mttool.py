@@ -2,6 +2,10 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 84
+#   - The gap between two requests / yt-dlp runs to zdf.de (HOST_GAP) is 1 s
+#     instead of 3 s, too (a try; back to 3 if ZDF answers HTTP 429 again).
+#
 # Version 83
 #   - yt-dlp's --sleep-requests for zdf.de URLs is 1 s instead of 3 s
 #     (YTDLP_SLEEP); the gap between two mttool.py requests / yt-dlp runs
@@ -724,7 +728,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 83
+VERSION = 84
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1461,7 +1465,7 @@ TARGET_RE = re.compile(r'zdf\.de/(?:video|play)(/filme/[a-z0-9-]+-movie-\d+)/([a
 HTTP_LOCK = threading.Lock()
 HTTP_PAUSE_UNTIL = {}           # host -> time.time() until which to wait (429)
 PARALLEL = 1                    # fetches one after the other (ZDF blocks bursts)
-HOST_GAP = {"zdf.de": 3.0}      # seconds between two requests to such a host
+HOST_GAP = {"zdf.de": 1.0}      # seconds between two requests to such a host
 YTDLP_SLEEP = 1.0               # yt-dlp --sleep-requests for HOST_GAP hosts
 HOST_LAST = {}                  # host suffix -> time of the last request
 DEBUG = False                   # --debug: log every server request
@@ -5313,7 +5317,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 83)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 84)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5836,7 +5840,7 @@ if __name__ == "__main__":
 #   (series not recognized)" (list-title notes, else only with --debug).
 #
 # Server requests: never in parallel (PARALLEL = 1; ZDF answered bursts
-#   with HTTP 429 for minutes). HOST_GAP {"zdf.de": 3}: at least that many
+#   with HTTP 429 for minutes). HOST_GAP {"zdf.de": 1}: at least that many
 #   seconds between two requests (pages, images, HEAD, yt-dlp runs) to such
 #   a host, and yt-dlp gets --sleep-requests 1 (YTDLP_SLEEP) for its
 #   URLs. Every
