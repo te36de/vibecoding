@@ -2,6 +2,14 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 81
+#   - FAILED / warning messages say who failed: "yt-dlp failed: URL not
+#     supported by yt-dlp (URL)", "ffmpeg failed (exit status 1; its messages
+#     are above)", "mttool.py: ..." / "mttool.py error: <Type>: ...".
+#   - ARD film pages (https://www.ardmediathek.de/film/<slug>/<id>, which
+#     yt-dlp does not support) work: as index page they list their video,
+#     as download argument they are replaced by it (AD/DGS versions skipped).
+#
 # Version 80
 #   - A "movie" whose Mediathek title ends in "(2023)" gets a note (list-title,
 #     else only with --debug): "note: 'Title (2023)' (URL): title ends in
@@ -706,7 +714,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 80
+VERSION = 81
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -1684,7 +1692,7 @@ def ard_ytdlp_entries(index_url):
                             "--no-warnings", index_url], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=300)
         if r.returncode:
-            raise RuntimeError(ytdlp_error(r.stderr) or r.returncode)
+            raise YtdlpError(ytdlp_error(r.stderr) or f"exit status {r.returncode}")
         out, todo = [], [json.loads(r.stdout)]
         while todo:
             e = todo.pop(0)
@@ -1699,7 +1707,7 @@ def ard_ytdlp_entries(index_url):
 
 
 ARD_API = "https://api.ardmediathek.de/page-gateway"
-ARD_GROUPING_RE = re.compile(r'/(?:serie|sendung)/([a-z0-9-]+)/(?:staffel-\d+/)?(Y3Jp[A-Za-z0-9_=-]+)')
+ARD_GROUPING_RE = re.compile(r'/(?:serie|sendung|film)/([a-z0-9-]+)/(?:staffel-\d+/)?(Y3Jp[A-Za-z0-9_=-]+)')
 ARD_SXEY_RE = re.compile(r'\(S(\d+)/E(\d+)\)')
 # AD, sign language, OV, Hörfassung, klare Sprache ... only as a separate part
 # of the title ("Klare Sprache beim Mord" would be an episode title)
@@ -2197,7 +2205,8 @@ def info_cmd(a):
         with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
             for n, (u, m, av, err) in enumerate(ex.map(one, todo), 1):
                 if err:
-                    msg = ytdlp_error(str(err)) or repr(err)
+                    msg = describe_error(err) if not isinstance(err, YtdlpError) else \
+                        "yt-dlp failed: " + friendly_ytdlp(ytdlp_error(str(err)) or str(err))
                     print(f"warning: {with_name(u, st)}: {msg}", file=sys.stderr)
                     continue
                 if m:
@@ -2879,7 +2888,7 @@ def list_titles(urls, a=None):
                                encoding="utf-8", errors="replace", timeout=300)
             if r.returncode or not r.stdout.strip():
                 err = ytdlp_error(r.stderr) or f"rc {r.returncode}"
-                return None, f"{url}: {err}"
+                return None, f"{url}: yt-dlp failed: {friendly_ytdlp(err)}"
             info = json.loads(r.stdout.strip().splitlines()[-1])
         notes = []
         stem, legacy = output_stem(info, url, a=a, notes=notes)
@@ -3188,6 +3197,32 @@ STUDIO = {"zdf": "ZDF", "ardbetamediathek": "ARD", "ardmediathek": "ARD", "ard":
           "artetv": "ARTE", "arte": "ARTE"}
 
 
+class YtdlpError(RuntimeError):
+    """yt-dlp failed (as opposed to mttool.py itself)"""
+
+
+def friendly_ytdlp(msg):
+    m = re.match(r"Unsupported URL:\s*(\S+)", msg or "")
+    return f"URL not supported by yt-dlp ({m.group(1)})" if m else msg
+
+
+def describe_error(e):
+    """failure text that says who failed: yt-dlp, ffmpeg (or another
+    program), or mttool.py itself"""
+    if isinstance(e, YtdlpError):
+        return f"yt-dlp failed: {friendly_ytdlp(str(e))}"
+    if isinstance(e, subprocess.CalledProcessError):
+        prog = Path(str((e.cmd or ["?"])[0])).name
+        return f"{prog} failed (exit status {e.returncode}; its messages are above)"
+    if isinstance(e, subprocess.TimeoutExpired):
+        return f"{Path(str((e.cmd or ['?'])[0])).name} did not finish within {e.timeout:.0f} s"
+    if isinstance(e, SystemExit):
+        return f"mttool.py: {e}"
+    if isinstance(e, (urllib.error.URLError, OSError)) and not isinstance(e, FileNotFoundError):
+        return f"mttool.py: network/file error: {e}"
+    return f"mttool.py error: {type(e).__name__}: {e}"
+
+
 def ytdlp_error(stderr):
     """yt-dlp's last error line without "ERROR: [Extractor] <id>: " and
     "(caused by ...)", e.g. "Unable to download JSON metadata: HTTP Error 404:
@@ -3204,7 +3239,7 @@ def ytdlp_meta(url):
                         "--print", META_FIELDS, url], capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=300)
     if r.returncode or not r.stdout.strip():
-        raise RuntimeError(ytdlp_error(r.stderr) or f"rc {r.returncode}")
+        raise YtdlpError(ytdlp_error(r.stderr) or f"exit status {r.returncode}")
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
@@ -3734,7 +3769,7 @@ def metadata_many(urls, a, series_url=None):
         except KeyboardInterrupt:
             raise
         except (Exception, SystemExit) as e:
-            print(f"FAILED: {with_name(url, st)}: {e}", file=sys.stderr)
+            print(f"FAILED: {with_name(url, st)}: {describe_error(e)}", file=sys.stderr)
             failed.append(url)
         finally:
             if st and not a.dry_run:
@@ -4411,7 +4446,7 @@ def mtvdl_convert(files, a):
                     write_xml(out_dir / "tvshow.nfo", t)
             print(f"done: {mkv}", file=sys.stderr)
         except Exception as e:
-            print(f"FAILED: {arg}: {e}", file=sys.stderr)
+            print(f"FAILED: {arg}: {describe_error(e)}", file=sys.stderr)
             failed += 1
     return 1 if failed else 0
 
@@ -4662,6 +4697,14 @@ def resolve_targets(items, st, a=None):
     the <mediathekurl> of that .nfo. Unknown names: error message, skipped"""
     urls, bad = [], 0
     for x in items:
+        if re.search(r"ardmediathek\.de/film/", x):
+            # an ARD film page (not supported by yt-dlp): its video, without AD/DGS versions
+            vids = index_play_urls(x)
+            print(f"note: {x}: ARD film page, its video: {' '.join(vids) or 'none found'}",
+                  file=sys.stderr)
+            urls += vids
+            bad += not vids
+            continue
         if re.match(r"https?://", x):
             urls.append(x)
             continue
@@ -4979,7 +5022,7 @@ def download_many(urls, a):
         except KeyboardInterrupt:
             raise
         except (Exception, SystemExit) as e:
-            print(f"FAILED: {with_name(url, st)}: {e}", file=sys.stderr)
+            print(f"FAILED: {with_name(url, st)}: {describe_error(e)}", file=sys.stderr)
             failed.append(url)
         finally:
             if st and not a.dry_run:
@@ -5222,7 +5265,7 @@ def main():
         a.force = False
         return max(rc, metadata_many(urls, a))
     if a.cmd == "download":
-        if a.url and not re.match(r"https?://", a.url):
+        if a.url and (not re.match(r"https?://", a.url) or "ardmediathek.de/film/" in a.url):
             nfo_urls = resolve_targets([a.url], a.state or State(), a)
             if len(nfo_urls) == 1:
                 a.url = nfo_urls[0]
@@ -5247,7 +5290,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 80)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 81)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
