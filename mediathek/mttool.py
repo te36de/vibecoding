@@ -2,6 +2,14 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 74
+#   - Page fetches wait and retry on HTTP 429/503 (Too Many Requests): Retry-
+#     After or 5, 10, 20 ... s (max 120 s, 6 tries), all threads pause for
+#     that host ("note: www.zdf.de: HTTP 429, waiting 10 s").
+#   - A failed availability lookup is no longer stored as "no dates" (it is
+#     tried again on the next run); empty "avail" stored by versions 69-73
+#     is fetched once more.
+#
 # Version 73
 #   - fixes version 72, which did not start (syntax error).
 #
@@ -653,7 +661,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 73
+VERSION = 74
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -664,7 +672,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -1327,10 +1337,35 @@ DIRECT_RE = re.compile(r'(?:https://www\.zdf\.de)?/(?:video|play)/([a-z]+/[a-z0-
 TARGET_RE = re.compile(r'zdf\.de/(?:video|play)(/filme/[a-z0-9-]+-movie-\d+)/([a-z0-9-]+)')
 
 
-def http_get(url):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read().decode("utf-8", "replace")
+HTTP_LOCK = threading.Lock()
+HTTP_PAUSE_UNTIL = {}           # host -> time.time() until which to wait (429)
+
+
+def http_get(url, tries=6):
+    """page text; on HTTP 429/503 (rate limit) wait (Retry-After, else 5, 10,
+    20 ... s, at most 120 s) and try again; all threads pause for that host"""
+    import time
+    import urllib.error
+    host = urllib.parse.urlsplit(url).netloc
+    for i in range(tries):
+        with HTTP_LOCK:
+            wait = HTTP_PAUSE_UNTIL.get(host, 0) - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 503) or i == tries - 1:
+                raise
+            ra = e.headers.get("Retry-After") if e.headers else None
+            delay = min(120, int(ra) if ra and ra.isdigit() else 5 * 2 ** i)
+            with HTTP_LOCK:
+                until = time.time() + delay
+                if until > HTTP_PAUSE_UNTIL.get(host, 0):
+                    HTTP_PAUSE_UNTIL[host] = until
+                    print(f"note: {host}: HTTP {e.code}, waiting {delay} s", file=sys.stderr)
 
 
 def zdf_play_url(movie_path):
@@ -3018,7 +3053,8 @@ def cached_meta(url, st=None, refresh=False):
 
 def avail_stale(e):
     """stored availability missing or from an older version"""
-    return not e or "avail" not in e or (e.get("avail_v") or 1) < AVAIL_VERSION
+    v = (e or {}).get("avail_v") or 1
+    return (not e or "avail" not in e or v < 2 or (v == 2 and not e["avail"]))
 
 
 def cached_avail(url, st=None, refresh=False):
@@ -3027,7 +3063,9 @@ def cached_avail(url, st=None, refresh=False):
     if not avail_stale(e) and not refresh:
         return e["avail"]
     av = availability(url, (e or {}).get("added"))
-    if st and (av or avail_stale(e)):
+    if av is None:                      # failed: keep what is stored
+        return (e or {}).get("avail") or {}
+    if st:
         st.set_ep(url, avail=av, avail_v=AVAIL_VERSION)
     return av
 
@@ -3128,7 +3166,8 @@ def urls_from_nfo(path):
 
 
 AVAIL_TAGS = ("mediathekfrom", "mediathekbroadcast", "mediathekloginonlyuntil", "mediathekuntil")
-AVAIL_VERSION = 2       # stored "avail" of older versions is fetched again
+AVAIL_VERSION = 3       # stored "avail" of older versions is fetched again
+                        # (version 2: only if empty, it may be a failed fetch)
 
 
 def local_to_utc_iso(t):
@@ -3177,7 +3216,7 @@ def availability(url, added=None):
                    "mediathekuntil": iso(u.group(1)) if u else None}
     except Exception as e:
         print(f"warning: no availability dates for {with_name(url)}: {e}", file=sys.stderr)
-        return {}
+        return None                     # not stored: tried again next time
     return {k: v for k, v in out.items() if v}
 
 
@@ -4993,7 +5032,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 73)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 74)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5135,8 +5174,12 @@ if __name__ == "__main__":
 #                               loginOnlyUntil; from = the entry's "added"
 #                               as UTC (ARD has no online-since date; meta
 #                               broadcastedOnDateTime is an older
-#                               broadcast). Stored with "avail_v": 2; older
-#                               "avail" is fetched again. ZDF video page:
+#                               broadcast). Stored with "avail_v": 3; v1
+#                               or an empty v2 "avail" is fetched again; a
+#                               failed lookup is not stored. All page
+#                               fetches retry on HTTP 429/503 (Retry-After
+#                               or 5*2^n s, max 120 s, 6 tries; per-host
+#                               pause shared by threads). ZDF video page:
 #                               "uploadDate" (else editorialDate), "expires"
 #                               (else endDate); ARTE player config
 #                               data.attributes.rights begin/end.
