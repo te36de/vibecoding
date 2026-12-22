@@ -2,6 +2,12 @@
 # ============================================================================
 # mttool.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 80
+#   - A "movie" whose Mediathek title ends in "(2023)" gets a note (list-title,
+#     else only with --debug): "note: 'Title (2023)' (URL): title ends in
+#     (2023), probably a series episode (series not recognized)" - ARD marks
+#     repeated episode titles of a series that way.
+#
 # Version 79
 #   - Movies (not episodes, not epdata.xml episodes) are named
 #     <name>.<production year>.mkv (Ghostbusters_-_Frozen_Empire.2024.mkv)
@@ -700,7 +706,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 79
+VERSION = 80
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 
 import argparse
@@ -2796,6 +2802,14 @@ def output_stem(info, url, ep=None, a=None, notes=None):
         return epdata_stem(epd[1]), [stem] + legacy
     if None in (ep or episode_info(info, url))[1:]:
         # a movie: name.<year>, so scrapers find films with common titles
+        ty = re.search(r"\(((?:19|20)\d\d)\)\s*$", info.get("title") or "")
+        if ty:      # ARD marks repeated episode titles of a series like that
+            msg = (f"note: {info.get('title')!r} ({url}): title ends in ({ty.group(1)}), "
+                   f"probably a series episode (series not recognized)")
+            if notes is not None:
+                notes.append(msg)
+            elif DEBUG:
+                print(msg, file=sys.stderr)
         year, src = production_year_src(info, url, getattr(a, "state", None),
                                         fetch=not getattr(a, "offline", False))
         if DEBUG and url not in YEAR_DEBUGGED:
@@ -5233,7 +5247,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 79)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 80)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -5749,7 +5763,9 @@ if __name__ == "__main__":
 #   already end with it; "<name>" is then an older name. Meta also keeps
 #   "production_year_from" (description / ZDF movie page / none); --debug:
 #   "debug: <name> - year Y from <from>" or "... - no year found (<from>)",
-#   once per URL and run.
+#   once per URL and run. A movie title ending in "(19xx|20xx)" gives the
+#   note "note: 'T' (URL): title ends in (Y), probably a series episode
+#   (series not recognized)" (list-title notes, else only with --debug).
 #
 # Server requests: never in parallel (PARALLEL = 1; ZDF answered bursts
 #   with HTTP 429 for minutes). HOST_GAP {"zdf.de": 3}: at least that many
