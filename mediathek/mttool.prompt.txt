@@ -1,4 +1,4 @@
-PROMPTS TO REPRODUCE THIS SCRIPT (version 85)
+PROMPTS TO REPRODUCE THIS SCRIPT (version 86)
 ----------------------------------------------------------------------------
 MAINTENANCE RULE: whenever a new version of this script is generated,
   1. increase VERSION and add an entry at the top of
@@ -51,7 +51,6 @@ Prompt 1:
     list-download INDEX_URL   download all of them (accepts the same
                               download options as download, except -o and
                               --info-json)
-    list-validate             run "list" on stored test pages, compare
     download [URL]            download URL, without URL read URLs line by
                               line from stdin (skip blank and # lines);
                               URL or a stdin line not starting with
@@ -381,16 +380,6 @@ Prompt 2 (list):
   numbered = "(k/M)" titles, season from "Staffel N" else collection order,
   only trailers skipped, then "; sub-collections: <title> [count], ...").
 
-Prompt 3 (list-validate):
-  Store a table VALIDATE {index_url: [expected play URLs]} in the script
-  (the 25 James Bond movies, 6 Ludwig episodes, 43 Doppelhaushaelfte
-  episodes, Babylon Berlin: 49 episodes; In aller Freundschaft as a number:
-  at least 1155 episodes), run list on each,
-  (ARTE: Mix Tape 8, Beforeigners 12, Twin Peaks 48), compare as sets of
-  video ids (ARTE programme id, else last URL path component; report missing,
-  extra, duplicates), --print-current prints the current results as a new
-  table.
-
 Prompt 4 (download: formats):
   Run "yt-dlp -J" (or use --info-json FILE), analyse the formats and
   download each chosen format separately with
@@ -505,7 +494,7 @@ Prompt 6b (local state):
   <id>: " and "(caused by ...)"), expiry diagnostics, info names
   of entries without "meta".
   The file was named .mediathek_mkv.json before: rename it when found
-  (not for selfupdate/list-validate), warn and use .mttool.json if both.
+  (not for selfupdate), warn and use .mttool.json if both.
 
 <year> in every .nfo (after <title>): production_year(): description
   start matching YEAR_DESC_RE ("Spielfilm|Fernsehfilm|Kinofilm|...|Krimi

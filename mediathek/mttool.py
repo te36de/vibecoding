@@ -22,9 +22,6 @@ Usage:
                                                   would create (no download); --url: with
                                                   the video URL after a tab
   mttool.py list-download INDEX_URL [opts] download all of them
-  mttool.py list-validate [--print-current]
-                                                  run "list" on the built-in test pages
-                                                  and compare with stored results
   mttool.py list-download-metadata INDEX_URL [--force] [--dry-run] [--quiet-skip]
   mttool.py list-download-all INDEX_URL [opts]
                                                   list-download, then metadata for the
@@ -62,7 +59,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 85
+VERSION = 86
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 CHANGELOG_URL = UPDATE_URL.replace("mttool.py", "mttool.changelog.txt")
 
@@ -1631,287 +1628,6 @@ def info_print(st, a):
         if act[k].get("file") and Path(act[k]["file"]).exists()))
     known = {Path(e["file"]).name for e in eps.values() if e.get("file")}
     section("untracked", sorted(p.name for p in Path(".").glob("*.mkv") if p.name not in known))
-
-
-# ---------------------------------------------------------------- list-validate
-# Expected "list" results (order does not matter, compared by video ID).
-# Regenerate an entry with
-#   mttool.py list-validate --print-current
-VALIDATE = {
-    # long-running series: number = minimum count of episodes
-    # (the short show URL is resolved via its "Zu den Staffeln" series link)
-    "https://www.ardmediathek.de/inallerfreundschaft": 1155,
-    # 6 episodes; the 6 "Originalversion" items are not listed (their audio
-    # is added by download)
-    "https://www.ardmediathek.de/serie/sherlock/staffel-1/Y3JpZDovL3dkci5kZS9vbmUvc2hlcmxvY2s/1": [
-        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtMzZlNTVkYzUtZGM0Mi00MTRmLTg1MDEtYWZkN2Q4YmQ0YWI4",
-        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtOWU1ZDYxNDgtMWZkMC00NzhiLTlhM2MtNDFlMWJlMDhiY2Jk",
-        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtMmVhMzRkZjktYTBkOS00NjZiLThjMjgtY2U2MmZhNjUyMzc5",
-        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtM2UzOTRjYTgtYTc4ZS00YTAzLWJkZDMtYTNlNGQ4ZTA4Yzlj",
-        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtZTg5NTFiZDEtNDZmNC00ZTQ1LWIyN2MtMmZlNGI1NzE5MmFi",
-        "https://www.ardmediathek.de/video/Y3JpZDovL3dkci5kZS9CZWl0cmFnLXNvcGhvcmEtMTNjYTA2ZjQtNGJiZS00ZTk0LWI1ZTgtYjBiMTQ1NjBjMTQz",
-    ],
-    "https://www.zdf.de/james-bond-filme-collection-100": [
-        "https://www.zdf.de/play/filme/james-bond-007---der-spion-der-mich-liebte-movie-100/james-bond-007---der-spion-der-mich-liebte-100",
-        "https://www.zdf.de/play/filme/james-bond-007---im-geheimdienst-ihrer-majestaet-movie-100/james-bond-007---im-geheimdienst-ihrer-majestaet-102",
-        "https://www.zdf.de/play/filme/james-bond-007---goldfinger-movie-100/james-bond-007---goldfinger-102",
-        "https://www.zdf.de/play/filme/james-bond-007---skyfall-movie-100/james-bond-007---skyfall-102",
-        "https://www.zdf.de/play/filme/james-bond-007---goldeneye-movie-100/james-bond-007---goldeneye-102",
-        "https://www.zdf.de/play/filme/james-bond-007---casino-royale-movie-102/james-bond-007---casino-royale-104",
-        "https://www.zdf.de/play/filme/james-bond-007---ein-quantum-trost-movie-100/james-bond-007---ein-quantum-trost-102",
-        "https://www.zdf.de/play/filme/james-bond-007---spectre-movie-100/james-bond-007---spectre-102",
-        "https://www.zdf.de/play/filme/james-bond-007---der-morgen-stirbt-nie-movie-100/james-bond-007---der-morgen-stirbt-nie-102",
-        "https://www.zdf.de/play/filme/james-bond-007---die-welt-ist-nicht-genug-movie-100/james-bond-007---die-welt-ist-nicht-genug-102",
-        "https://www.zdf.de/play/filme/james-bond-007---stirb-an-einem-anderen-tag-movie-100/james-bond-007---stirb-an-einem-anderen-tag-102",
-        "https://www.zdf.de/play/filme/james-bond-007---der-hauch-des-todes-movie-100/james-bond-007---der-hauch-des-todes-100",
-        "https://www.zdf.de/play/filme/james-bond-007---lizenz-zum-toeten-movie-100/james-bond-007---lizenz-zum-toeten-100",
-        "https://www.zdf.de/play/filme/james-bond-007---leben-und-sterben-lassen-movie-100/james-bond-007---leben-und-sterben-lassen-100",
-        "https://www.zdf.de/play/filme/james-bond-007---der-mann-mit-dem-goldenen-colt-movie-100/james-bond-007---der-mann-mit-dem-goldenen-colt-102",
-        "https://www.zdf.de/play/filme/james-bond-007---moonraker---streng-geheim-movie-100/james-bond-007---moonraker---streng-geheim-100",
-        "https://www.zdf.de/play/filme/james-bond-007---in-toedlicher-mission-movie-100/james-bond-007---in-toedlicher-mission-100",
-        "https://www.zdf.de/play/filme/james-bond-007---octopussy-movie-100/james-bond-007---octopussy-102",
-        "https://www.zdf.de/play/filme/james-bond-007---im-angesicht-des-todes-movie-100/james-bond-007---im-angesicht-des-todes-102",
-        "https://www.zdf.de/play/filme/james-bond-007---jagt-dr-no-movie-100/james-bond-007---jagt-dr-no-102",
-        "https://www.zdf.de/play/filme/james-bond-007---liebesgruesse-aus-moskau-movie-100/james-bond-007---liebesgruesse-aus-moskau-102",
-        "https://www.zdf.de/play/filme/james-bond-007---feuerball-movie-100/james-bond-007---feuerball-102",
-        "https://www.zdf.de/play/filme/james-bond-007---man-lebt-nur-zweimal-movie-100/james-bond-007---man-lebt-nur-zweimal-102",
-        "https://www.zdf.de/play/filme/james-bond-007---diamantenfieber-movie-100/james-bond-007---diamantenfieber-102",
-        "https://www.zdf.de/play/filme/james-bond-007---sag-niemals-nie-movie-100/james-bond-007---sag-niemals-nie-100",
-    ],
-    "https://www.zdf.de/serien/ludwig-moerderische-raetsel-100": [
-        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-ein-hilferuf-aus-cambridge-100",
-        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-wo-steckt-peter-williams-100",
-        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-stadtfuehrung-mit-todesfolge-100",
-        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-das-baustellen-rueckwaerts-schachmatt-100",
-        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-mord-von-geisterhand-100",
-        "https://www.zdf.de/play/serien/ludwig-moerderische-raetsel-100/ludwig---moerderische-raetsel-lucy-das-blutige-messer-und-eine-leiche-100",
-    ],
-    "https://www.zdf.de/serien/doppelhaushaelfte-102": [
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/chancengleichheit-102",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/gut-fuer-die-nachbarschaft-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/schall-und-rauch-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/brian-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/vorrundenaus-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/die-kamera-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/mediation-102",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/schoenebuntefelde-achtteilige-comedyserie-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/frida-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/golfkrieg-102",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/verpasste-chancen-110",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/amour-fou-106",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/invasion-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/meta-110",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/werwolf-mafia-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/nacht-in-finsterfelde-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/gender-pay-gap-104",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/die-zone-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/hausaufgaben-106",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/omerta-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/immer-aerger-mit-oma-thuy-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/vaeter-102",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/work-life-balance-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/der-traum-ist-aus-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/der-switch-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/neue-nachbarn-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/roccos-rache-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/ortsversteher-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/therapie-102",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/tausend-mal-beruehrt-112",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/cultural-heritage-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/money-talks-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/schoene-bescherung-110",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/daily-drama-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/erben-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/musical-102",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/zurueck-in-die-gegenwart-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/ueberfall-120",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/mann-aus-schoenefelde-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/ufo-110",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/fahrerlaubnis-104",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/roadtrip-100",
-        "https://www.zdf.de/play/serien/doppelhaushaelfte-102/das-ende-108",
-    ],
-    "https://www.ardmediathek.de/serie/babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1": [
-        # 49 episodes S01E01..S05E09 (S05E09: documentary) + 3 specials; compared by ID
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9kZmM3MWZjNS1iNzRlLTRhNzktODVhYy1jOTczYjBiZWMyNWRfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8zYTc4YzI5Mi1mMTRiLTQxY2ItOGJkZi1iOWVjM2NlMzFhNDBfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS85Y2VmZGM5OC1lN2JkLTRhYTctOTQ3YS00NDRhNmRkNDVlM2FfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9kMjYxYzNhYi03YmM5LTQ3MGYtOTcyNC1iYzcxYzk3OWRjN2JfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8yZjlkN2JkNC1hZTk2LTRhNzItYThjMC1lYTgwNDUwNzBlNjJfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS80YWY0NGFlMS0yYWM1LTQ2NjQtODg3ZS1kZjAzM2Y0NTZmNDNfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8wMWQzYmQ4YS02N2Y3LTQ2NDgtYWE0OC01MDA0YjJiNjEyYWZfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9hZDg0MzhkOC1jYzQxLTRmMDEtODZhYS1mMWIwNjllZTU2ZmJfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS83NjlkNjZkOC1iNjM2LTQyNmItODNmZC0yZjkxZDI5MGI4MWFfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS80YzE0NjYyZS1iNGQ3LTRiZWEtOGQ3MS03MmEzNGYzYzg4NGNfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS82NzhlZWIzZi01MmVmLTRkMjMtYjg0Ny02YWY3YzI4YWU1MzVfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9mNjY5OThkYi1lN2YwLTRiMTMtYTU3Ni03NjRmYzQzZWNlZGRfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS85YzVmNmIxMS0zNDYzLTQxN2EtOTFkNS01MGQxMzA0ZWMwYmRfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS80NGJjNWM3MS1kNmRlLTRiYmItODA1Yi04MzIyMDY0ODc4NmVfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8wNGZlZTc1ZS0yOTE1LTQyZjEtYTE4Yi1mNWM3OWFlZTZiZjFfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8xYjI4Mzg3YS1mZGMxLTQxMDktOWFhMS02NzAzNDgxMjcxMjRfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9jZGU1MmVlNy02YjM3LTQ3ZWItYmFjZC0zYmY0ZWU1YzljMDVfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS84MzUxZTYwZC1lMjMwLTQyODctYTU2ZC1lNDE1MTkxNjNiNjBfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9hY2YyYTQyOS0zMjNmLTRiYzAtYTJmYS1kMGZjZWFjYzkxZGVfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8xOGIzM2ZiNy1iYzcyLTQ3ZDktYWY2Ni04NGUyMGIyMDM4NWZfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8xNmJmNjEzNC1jMmZhLTRkYjMtYjdlOS04NDNkNzgwMjY4OGRfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS85ZmUxZDFmYS1lMjA1LTQ5MzktYjM4Mi05MzI2YjM5ZDlmMmNfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9mNzNiODQ2Yy00MWRlLTQyMTUtOWQwYi05MWFlMmNlNGZjMzlfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9iMGQ1NTBiYS04YjVkLTQ4OTAtOGYyYi1iMTg2MjAyNmE4MjFfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9mYzUyODljYi0xYjZkLTQyN2ItODI5MS1lZjE2NzAzMzQwMDVfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS84YjdhZTlkZS03NDUzLTQ1ZjctYWJlZi01MDgwNGNhMzExMDdfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8yZTc4OTNlOS1hZDY2LTQwMDgtODA3OC1hYmQxOTEzMzI0MzlfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS84NTNjNGFmMS1jMGEyLTQzNmMtYTU5Mi00YmQzZDdjMzFiODFfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9jYWFkY2E2My00YzUxLTRiNmMtYmY1NS1mN2ZkMTllNWNmZTlfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9kNTQ5MThiYS02OTkwLTQzMjktOTEzYy04OWRiMzhmMjE4MGVfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8wNTc3ZmY5YS03YTBkLTQ4ZjItYmE3Yi1iMDMyYWViYzA1ZGNfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS83M2VjNDc5NS1jNzY0LTQxMGItOWVkYS02NjMxMmY0MWRhYmFfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9mYjBlMTg5Mi02MTkyLTRhYWQtYTJjMS0xMmM4YTI5NTBjMzNfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS83MjA0Njg5ZS0yOGI1LTRlNjgtODYwMS0xOTJiNjkzYjUzM2JfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS80NTk5NzI4NS0yNDM4LTQ5YzEtYjE0YS0xZGY4MTY1MTZmN2NfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9lZTBmZTZhZi1lM2U5LTQzMjAtODIwNC1iZmQ5NmIzYjk5ZWVfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8zOTFlMjE3MS1lYjA3LTRmYjktYTEzZi0zMTg2NWJmNTIyYTBfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9lMzI5YzYyZi1mN2E5LTQwMmItODQ2Mi00MDM5ZGVjNjI5NzhfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9jMjRmOThmZi1iYjQ4LTRjZmQtODRiYi0zNGYyYzM0MTM1NzJfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS8zNzg3ZDNhYS1jZGZmLTQ5N2UtYTkwZC0xYTViMWZiNDRmNmNfZ2FuemVTZW5kdW5n",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEX2I3NWI0M2E1LTUyNTgtNDczMi1hZmUxLTAzYTkzYzNhNDg2MF9nYW56ZVNlbmR1bmc",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzJhZWVhZjY3LWZmNDQtNGFjMy04MjI3LTVkZTE0MjRhZWMyZV9nYW56ZVNlbmR1bmc",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzVmYTZmYjViLTZjODUtNDRjYS1hNDUwLWFjMTIwYzIzYjFlN19nYW56ZVNlbmR1bmc",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzRkYWYyZGQ1LTMxMmEtNGU4Zi05ZTRhLTMwYjQ1MTU5NmM0ZF9nYW56ZVNlbmR1bmc",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEX2QyMjczMDRmLWMyYzctNDYzNC1iYmYzLWE5OTZlNTAxZDE3N19nYW56ZVNlbmR1bmc",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEX2Q4ZGM1ODYzLWE2NDUtNDgxNy04Y2VmLTNjYzYyZmY1NzdlYl9nYW56ZVNlbmR1bmc",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzhjYzZkMTljLWM2YmQtNDcyZi1iODQ5LTEzNmI5ZDdlYjExYV9nYW56ZVNlbmR1bmc",
-        "https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9wbGFuQVJEXzU2NTVlMzExLWVlYzUtNGExYy05OGZiLThmZDA3Mjc3ZTEwMF9nYW56ZVNlbmR1bmc",
-        "https://www.ardmediathek.de/video/Y3JpZDovL3N3ci5kZS9hZXgvbzIzNDkyMDY",
-    ],
-    "https://www.arte.tv/de/videos/RC-028051/mix-tape/": [
-        "https://www.arte.tv/de/videos/129329-001-A/",
-        "https://www.arte.tv/de/videos/129329-002-A/",
-        "https://www.arte.tv/de/videos/129329-003-A/",
-        "https://www.arte.tv/de/videos/129329-004-A/",
-        "https://www.arte.tv/de/videos/129329-005-A/",
-        "https://www.arte.tv/de/videos/129329-006-A/",
-        "https://www.arte.tv/de/videos/129329-007-A/",
-        "https://www.arte.tv/de/videos/129329-008-A/",
-    ],
-    "https://www.arte.tv/de/videos/RC-027966/beforeigners-moerderische-zeiten/": [
-        "https://www.arte.tv/de/videos/129848-001-A/",
-        "https://www.arte.tv/de/videos/129848-002-A/",
-        "https://www.arte.tv/de/videos/129848-003-A/",
-        "https://www.arte.tv/de/videos/129848-004-A/",
-        "https://www.arte.tv/de/videos/129848-005-A/",
-        "https://www.arte.tv/de/videos/129848-006-A/",
-        "https://www.arte.tv/de/videos/129848-007-A/",
-        "https://www.arte.tv/de/videos/129848-008-A/",
-        "https://www.arte.tv/de/videos/129848-009-A/",
-        "https://www.arte.tv/de/videos/129848-010-A/",
-        "https://www.arte.tv/de/videos/129848-011-A/",
-        "https://www.arte.tv/de/videos/129848-012-A/",
-    ],
-    "https://www.arte.tv/de/videos/RC-027513/twin-peaks/": [
-        # Staffel 1 (8), Staffel 2 (22), The Return (18)
-        "https://www.arte.tv/de/videos/044639-001-A/",
-        "https://www.arte.tv/de/videos/044639-002-A/",
-        "https://www.arte.tv/de/videos/044639-003-A/",
-        "https://www.arte.tv/de/videos/044639-004-A/",
-        "https://www.arte.tv/de/videos/044639-005-A/",
-        "https://www.arte.tv/de/videos/044639-006-A/",
-        "https://www.arte.tv/de/videos/044639-007-A/",
-        "https://www.arte.tv/de/videos/044639-008-A/",
-        "https://www.arte.tv/de/videos/044639-009-A/",
-        "https://www.arte.tv/de/videos/044639-010-A/",
-        "https://www.arte.tv/de/videos/044639-011-A/",
-        "https://www.arte.tv/de/videos/044639-012-A/",
-        "https://www.arte.tv/de/videos/044639-013-A/",
-        "https://www.arte.tv/de/videos/044639-014-A/",
-        "https://www.arte.tv/de/videos/044639-015-A/",
-        "https://www.arte.tv/de/videos/044639-016-A/",
-        "https://www.arte.tv/de/videos/044639-017-A/",
-        "https://www.arte.tv/de/videos/044639-018-A/",
-        "https://www.arte.tv/de/videos/044639-019-A/",
-        "https://www.arte.tv/de/videos/044639-020-A/",
-        "https://www.arte.tv/de/videos/044639-021-A/",
-        "https://www.arte.tv/de/videos/044639-022-A/",
-        "https://www.arte.tv/de/videos/044639-023-A/",
-        "https://www.arte.tv/de/videos/044639-024-A/",
-        "https://www.arte.tv/de/videos/044639-025-A/",
-        "https://www.arte.tv/de/videos/044639-026-A/",
-        "https://www.arte.tv/de/videos/044639-027-A/",
-        "https://www.arte.tv/de/videos/044639-028-A/",
-        "https://www.arte.tv/de/videos/044639-029-A/",
-        "https://www.arte.tv/de/videos/044639-030-A/",
-        "https://www.arte.tv/de/videos/126177-001-A/",
-        "https://www.arte.tv/de/videos/126177-002-A/",
-        "https://www.arte.tv/de/videos/126177-003-A/",
-        "https://www.arte.tv/de/videos/126177-004-A/",
-        "https://www.arte.tv/de/videos/126177-005-A/",
-        "https://www.arte.tv/de/videos/126177-006-A/",
-        "https://www.arte.tv/de/videos/126177-007-A/",
-        "https://www.arte.tv/de/videos/126177-008-A/",
-        "https://www.arte.tv/de/videos/126177-009-A/",
-        "https://www.arte.tv/de/videos/126177-010-A/",
-        "https://www.arte.tv/de/videos/126177-011-A/",
-        "https://www.arte.tv/de/videos/126177-012-A/",
-        "https://www.arte.tv/de/videos/126177-013-A/",
-        "https://www.arte.tv/de/videos/126177-014-A/",
-        "https://www.arte.tv/de/videos/126177-015-A/",
-        "https://www.arte.tv/de/videos/126177-016-A/",
-        "https://www.arte.tv/de/videos/126177-017-A/",
-        "https://www.arte.tv/de/videos/126177-018-A/",
-    ],
-}
-
-
-def list_validate(print_current=False):
-    failed = 0
-    current = {}
-    for index_url, expected in VALIDATE.items():
-        try:
-            got = index_play_urls(index_url)
-        except Exception as e:
-            print(f"FAIL  {index_url}: {e}")
-            failed += 1
-            continue
-        current[index_url] = got
-        if isinstance(expected, int):
-            n = len(set(map(video_key, got)))
-            current[index_url] = n
-            if n < expected or n != len(got):
-                failed += 1
-                print(f"FAIL  {index_url}  (expected at least {expected}, got {n}"
-                      f"{', with duplicates' if n != len(got) else ''})")
-            else:
-                print(f"OK    {index_url}  ({n} URLs, at least {expected})")
-            continue
-        # compare by video ID (last path component), so URL spellings may differ
-        gk = {video_key(u): u for u in got}
-        ek = {video_key(u): u for u in expected}
-        missing = sorted(ek[k] for k in set(ek) - set(gk))
-        extra = sorted(gk[k] for k in set(gk) - set(ek))
-        dups = len(got) - len(gk)
-        if missing or extra or dups:
-            failed += 1
-            print(f"FAIL  {index_url}  (expected {len(set(expected))}, got {len(set(got))})")
-            for u in missing:
-                print(f"   missing: {u}")
-            for u in extra:
-                print(f"   extra  : {u}")
-            if dups:
-                print(f"   {dups} duplicate video(s) in output")
-        else:
-            print(f"OK    {index_url}  ({len(got)} URLs)")
-    if print_current:
-        print("VALIDATE = {")
-        for k, v in current.items():
-            if isinstance(v, int):
-                print(f"    {k!r}: {v},")
-                continue
-            print(f"    {k!r}: [")
-            for u in v:
-                print(f"        {u!r},")
-            print("    ],")
-        print("}")
-    print(f"{len(VALIDATE) - failed} ok, {failed} failed")
-    return 1 if failed else 0
 
 
 # ---------------------------------------------------------------- local state
@@ -4418,7 +4134,7 @@ def main():
     ap.add_argument("--debug", action="store_true",
                     help="log every request to a server (time, http or yt-dlp, URL); "
                          "may be given anywhere on the command line")
-    sub = ap.add_subparsers(dest="cmd", metavar="{info,list,list-title,list-download,list-download-metadata,list-download-all,list-validate,download,download-all,download-metadata,mtvdl-convert,epdata-rename,ignore,purge,fix-subs,selfupdate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{info,list,list-title,list-download,list-download-metadata,list-download-all,download,download-all,download-metadata,mtvdl-convert,epdata-rename,ignore,purge,fix-subs,selfupdate}")
 
     def epdata_opts(p):
         p.add_argument("--epdata", metavar="FILE",
@@ -4473,9 +4189,6 @@ def main():
     list_opts(p)
     dl_opts(p)
     p.add_argument("--url", action="store_true", help="also print each video's URL (after a tab)")
-    p = sub.add_parser("list-validate", help="check 'list' against stored expected results")
-    p.add_argument("--print-current", action="store_true",
-                   help="also print current results in VALIDATE format")
     p = sub.add_parser("mtvdl-convert", help="convert mtv_dl downloads (FILE.mp4 + .srt + .nfo) "
                                              "into .out/Series.SxxEyy.mkv + Kodi .nfo")
     p.add_argument("files", nargs="+", help="mtv_dl .mp4 files in the current directory")
@@ -4551,7 +4264,7 @@ def main():
         globals()["DEBUG"] = True
         sys.argv = [x for x in sys.argv if x != "--debug"]
     a = ap.parse_args()
-    if a.cmd and a.cmd not in ("selfupdate", "list-validate"):
+    if a.cmd and a.cmd != "selfupdate":
         migrate_state_file()
     if hasattr(a, "index_url"):
         a.index_urls = list(dict.fromkeys(a.index_url)) or from_file_urls()
@@ -4587,8 +4300,6 @@ def main():
         for u in list_index_urls(a):
             print(u, flush=True)
         return 0
-    if a.cmd == "list-validate":
-        return list_validate(a.print_current)
     if a.cmd == "mtvdl-convert":
         return mtvdl_convert(a.files, a)
     if a.cmd == "epdata-rename":

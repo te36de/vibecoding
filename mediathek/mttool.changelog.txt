@@ -1,5 +1,9 @@
 mttool.py -- CHANGELOG
 ----------------------------------------------------------------------------
+Version 86
+  - list-validate removed: its expected URL lists went stale as videos
+    expire, and it only checked listing, none of the later features.
+
 Version 85
   - Changelog and prompts moved out of the script into mttool.changelog.txt
     and mttool.prompt.txt (same GitHub directory); selfupdate shows the
