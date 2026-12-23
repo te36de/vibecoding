@@ -1,5 +1,13 @@
 mttool.py -- CHANGELOG
 ----------------------------------------------------------------------------
+Version 88
+  - ARTE: the whole credits box of the video page goes into the .nfo:
+    <director> (Regie), <credits> (Drehbuch), <studio> (Produktion),
+    <country>, <actor> with name/role/order (Mit), and the other roles
+    (Produzent/-in, Kamera, Schnitt, Musik ...) as
+    <mediathekcredit role="Kamera">Name</mediathekcredit>. Fetched once
+    per video and kept in .mttool.json (meta "credits").
+
 Version 87
   - Production year for ARTE videos from the video page's credits
     ({"code":"PRODUCTION_YEAR","values":["1976"]}), e.g. Inspektor Clouseau

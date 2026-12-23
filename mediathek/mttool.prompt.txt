@@ -1,4 +1,4 @@
-PROMPTS TO REPRODUCE THIS SCRIPT (version 87)
+PROMPTS TO REPRODUCE THIS SCRIPT (version 88)
 ----------------------------------------------------------------------------
 MAINTENANCE RULE: whenever a new version of this script is generated,
   1. increase VERSION and add an entry at the top of
@@ -502,7 +502,14 @@ Prompt 6b (local state):
   /play|video/filme/<slug>-movie-NNN the page https://www.zdf.de/filme/
   <slug>-movie-NNN, "productionPeriod":{"label":"2024"}; for ARTE
   /videos/<programme id>/ the video page's credits entry
-  {"code":"PRODUCTION_YEAR","label":"Jahr","values":["1976"]}; cached in the
+  {"code":"PRODUCTION_YEAR","label":"Jahr","values":["1976"]};
+  ARTE credits: the page's "credits":[{"code","label","values"}] array
+  (parsed by bracket matching after un-escaping \"), kept in meta
+  "credits" ([] none; failed fetch not kept); in the .nfo (not for epdata
+  episodes): ACT "Name (Role)" -> <actor><name/><role/><order/>, REA ->
+  <director>, SCE -> <credits>, PRD -> <studio> (unless equal to the
+  channel studio), COUNTRY -> <country>, PRODUCTION_YEAR/ORIGIN skipped,
+  every other code -> <mediathekcredit role="<label>">value</...>; cached in the
   entry's meta "production_year" ("" = none; a failed fetch is not cached);
   added in place to existing .nfo without <year> when meta is stored.
   Movies (Mediathek name without season/episode, no epdata match) are

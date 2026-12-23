@@ -59,7 +59,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 87
+VERSION = 88
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 CHANGELOG_URL = UPDATE_URL.replace("mttool.py", "mttool.changelog.txt")
 
@@ -673,15 +673,13 @@ def production_year_src(info, url, st=None, fetch=True):
     if not year and (mm or arte) and not fetch:
         return None, "not fetched"
     if not year and arte:               # credits on the page: {"code":"PRODUCTION_YEAR",...}
-        try:
-            h = re.sub(r'\\+"', '"', http_get(page))
-            y = re.search(r'"code"\s*:\s*"PRODUCTION_YEAR"[^}]*?"values"\s*:\s*\[\s*"\D*((?:19|20)\d\d)', h)
-            if y:
-                year, src = y.group(1), "ARTE page"
-        except Exception as ex:
-            print(f"warning: no production year for {with_name(url, st)}: {describe_error(ex)}",
-                  file=sys.stderr)
+        cr = arte_credits(info, url, st)
+        if cr is None:
             return None, "lookup failed"
+        y = next((re.search(r"(?:19|20)\d\d", v) for c in cr if c["code"] == "PRODUCTION_YEAR"
+                  for v in c["values"]), None)
+        if y:
+            year, src = y.group(0), "ARTE page"
     if not year and mm:
         try:
             h = re.sub(r'\\+"', '"', http_get(f"{ZDF}/filme/{mm.group(1)}"))
@@ -699,6 +697,89 @@ def production_year_src(info, url, st=None, fetch=True):
 
 
 YEAR_DEBUGGED = set()
+
+
+def parse_arte_credits(html):
+    """the credits box of an ARTE video page: [{"code", "label", "values"}]
+    (codes seen: ACT "Name (Role)", REA director, SCE screenplay, PRD
+    production company, PRO producer, IMA camera, MON editing, MUS music,
+    COUNTRY, PRODUCTION_YEAR, ORIGIN)"""
+    h = re.sub(r'\\+"', '"', html)
+    i = h.find('"credits":[')
+    if i < 0:
+        return []
+    depth, k = 0, i + len('"credits":')
+    for j in range(k, min(len(h), k + 200000)):
+        if h[j] == "[":
+            depth += 1
+        elif h[j] == "]":
+            depth -= 1
+            if depth == 0:
+                try:
+                    cr = json.loads(h[k:j + 1])
+                except ValueError:
+                    return []
+                return [{"code": c.get("code") or "", "label": c.get("label") or "",
+                         "values": [str(v) for v in c.get("values") or [] if v]}
+                        for c in cr if isinstance(c, dict)]
+    return []
+
+
+def arte_credits(info, url, st=None):
+    """credits of an ARTE video (page fetch once, kept in meta "credits");
+    [] if none or not ARTE, None if the fetch failed"""
+    page = info.get("webpage_url") or url or ""
+    if not re.search(r"arte\.tv/\w\w/videos/\d{6}-\d{3}-[A-Z]", page):
+        return []
+    e = st.ep(url) if st else None
+    meta = (e or {}).get("meta")
+    if meta is not None and "credits" in meta:
+        return meta["credits"]
+    if "credits" in info:
+        return info["credits"]
+    try:
+        cr = parse_arte_credits(http_get(page))
+    except Exception as ex:
+        print(f"warning: no credits for {with_name(url, st)}: {describe_error(ex)}", file=sys.stderr)
+        return None
+    if meta is not None:
+        meta["credits"] = cr
+        st.dirty = True
+    return cr
+
+
+def credits_nfo(root, credits, have_studio=None):
+    """Kodi fields from ARTE credits: <director>, <credits> (writers),
+    <studio> (production company), <country>, <actor> name/role/order; the
+    other roles (producer, camera, editing, music ...) as
+    <mediathekcredit role="Kamera">Name</mediathekcredit>"""
+    for c in credits or []:
+        code, label, vals = c["code"], c["label"], c["values"]
+        if code == "ACT":
+            for n, v in enumerate(vals):
+                m = re.match(r"\s*(.*?)\s*\((.*)\)\s*$", v)
+                act = ET.SubElement(root, "actor")
+                sub_el(act, "name", m.group(1) if m else v.strip())
+                sub_el(act, "role", m.group(2) if m else None)
+                sub_el(act, "order", n)
+        elif code == "REA":
+            for v in vals:
+                sub_el(root, "director", v)
+        elif code == "SCE":
+            for v in vals:
+                sub_el(root, "credits", v)
+        elif code == "PRD":
+            for v in vals:
+                if v != have_studio:
+                    sub_el(root, "studio", v)
+        elif code == "COUNTRY":
+            for v in vals:
+                sub_el(root, "country", v)
+        elif code in ("PRODUCTION_YEAR", "ORIGIN"):
+            continue
+        else:
+            for v in vals:
+                sub_el(root, "mediathekcredit", v, role=label or code)
 
 
 def zdf_pseudo_numbers(page):
@@ -2636,6 +2717,8 @@ def write_metadata(url, a, dest_dir=Path(".")):
     sub_el(root, "mediathekurl", url)
     for k, v in cached_avail(url, st, getattr(a, "refresh", False) or getattr(a, "force", False)).items():
         sub_el(root, k, v)
+    if not epd:                         # epdata.xml has its own director/credits
+        credits_nfo(root, arte_credits(info, url, st), studio)
     if epd:
         sub_el(root, "premiered", day)
         epdata_nfo(root, epd[0], epd[1])
