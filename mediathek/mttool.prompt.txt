@@ -1,4 +1,4 @@
-PROMPTS TO REPRODUCE THIS SCRIPT (version 88)
+PROMPTS TO REPRODUCE THIS SCRIPT (version 89)
 ----------------------------------------------------------------------------
 MAINTENANCE RULE: whenever a new version of this script is generated,
   1. increase VERSION and add an entry at the top of
@@ -509,7 +509,21 @@ Prompt 6b (local state):
   episodes): ACT "Name (Role)" -> <actor><name/><role/><order/>, REA ->
   <director>, SCE -> <credits>, PRD -> <studio> (unless equal to the
   channel studio), COUNTRY -> <country>, PRODUCTION_YEAR/ORIGIN skipped,
-  every other code -> <mediathekcredit role="<label>">value</...>; cached in the
+  every other code -> <mediathekcredit role="<label>">value</...>;
+  ARD/ZDF (no ARTE credits): desc_credits(description) in the same
+  format: "Regie|Buch|Drehbuch|Autor(in)|Kamera|Musik|Schnitt|Produktion|
+  Produzent(in)|Darsteller: values" up to | / " - " / " I <key>:" / line or
+  sentence end; cast "Mit A, B, C u.a." (several "Mit" sentences: prefer
+  the one ending in "u.a.", then the most names); values split at , / und /
+  &, "u.a." removed, kept only if name-like (2-4 capitalized words, von/de/
+  ... allowed) and at least half are, prefixes of other values dropped
+  ("Florian I"); actor roles from "Role Name (Actor)" in the text (1-2
+  capitalized words, without articles/relations like Dem, Frau, Sohn,
+  Vorgesetzter); country = the words between the genre word and the year
+  of YEAR_DESC_RE (split at / , und). epdata.xml episodes: REA/SCE skipped
+  (epdata has them), the rest written. <genre> for ZDF movies from the
+  movie page's "genreMetaCollection":{"title":...} (meta "genre", fetched
+  with the year); cached in the
   entry's meta "production_year" ("" = none; a failed fetch is not cached);
   added in place to existing .nfo without <year> when meta is stored.
   Movies (Mediathek name without season/episode, no epdata match) are

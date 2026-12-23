@@ -1,5 +1,14 @@
 mttool.py -- CHANGELOG
 ----------------------------------------------------------------------------
+Version 89
+  - ARD/ZDF: credits parsed from the description into the .nfo like ARTE's:
+    "Mit A, B u.a." -> <actor> (role from "Role (Actor)" in the plot, e.g.
+    Commissario Brunetti), "Buch:" -> <credits>, "Regie:" -> <director>,
+    "Kamera:", "Musik:", "Schnitt:" ... -> <mediathekcredit>, the country
+    from "Spielfilm Deutschland 2014" -> <country>; only name-like values.
+    Episodes matched in epdata.xml keep director/writers from epdata.xml
+    but get actors etc. too. ZDF movies: <genre> from the movie page.
+
 Version 88
   - ARTE: the whole credits box of the video page goes into the .nfo:
     <director> (Regie), <credits> (Drehbuch), <studio> (Produktion),

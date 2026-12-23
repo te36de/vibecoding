@@ -59,7 +59,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 88
+VERSION = 89
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 CHANGELOG_URL = UPDATE_URL.replace("mttool.py", "mttool.changelog.txt")
 
@@ -686,6 +686,9 @@ def production_year_src(info, url, st=None, fetch=True):
             y = re.search(r'"productionPeriod"\s*:\s*\{\s*"label"\s*:\s*"\D*((?:19|20)\d\d)', h)
             if y:
                 year, src = y.group(1), "ZDF movie page"
+            g = re.search(r'"genreMetaCollection"\s*:\s*\{\s*"title"\s*:\s*"([^"]+)"', h)
+            if meta is not None:
+                meta["genre"] = json_unescape(g.group(1)) if g else ""
         except Exception as ex:
             print(f"warning: no production year for {with_name(url, st)}: {ex}", file=sys.stderr)
             return None, "lookup failed"    # not stored: tried again next time
@@ -697,6 +700,35 @@ def production_year_src(info, url, st=None, fetch=True):
 
 
 YEAR_DEBUGGED = set()
+
+
+def zdf_genre(info, url, st=None):
+    """genre of a ZDF movie (its movie page's genreMetaCollection title, fetched
+    together with the year and kept in meta "genre"); None if unknown"""
+    e = st.ep(url) if st else None
+    meta = (e or {}).get("meta") or {}
+    if "genre" in meta:
+        return meta["genre"] or None
+    page = info.get("webpage_url") or url or ""
+    mm = re.search(r"zdf\.de/(?:play|video)/filme/([a-z0-9-]+-movie-\d+)", page)
+    if not mm or not e or not e.get("meta"):
+        return None
+    try:
+        h = re.sub(r'\\+"', '"', http_get(f"{ZDF}/filme/{mm.group(1)}"))
+    except Exception:
+        return None
+    g = re.search(r'"genreMetaCollection"\s*:\s*\{\s*"title"\s*:\s*"([^"]+)"', h)
+    genre = json_unescape(g.group(1)) if g else ""
+    e["meta"]["genre"] = genre
+    st.dirty = True
+    return genre or None
+
+
+def json_unescape(t):
+    try:
+        return json.loads('"' + t + '"')
+    except ValueError:
+        return t
 
 
 def parse_arte_credits(html):
@@ -748,13 +780,81 @@ def arte_credits(info, url, st=None):
     return cr
 
 
-def credits_nfo(root, credits, have_studio=None):
+CREDIT_KEYS = {"Regie": "REA", "Buch": "SCE", "Drehbuch": "SCE", "Autor": "SCE", "Autorin": "SCE",
+               "Kamera": "IMA", "Musik": "MUS", "Schnitt": "MON", "Produktion": "PRD",
+               "Produzent": "PRO", "Produzentin": "PRO", "Darsteller": "ACT"}
+ROLE_STOP = set("""Dem Den Der Die Das Des Ein Eine Einen Einem Seine Seinen Seinem Ihre Ihren
+    Ihrem Frau Mann Sohn Tochter Vater Mutter Bruder Schwester Onkel Tante Vorgesetzter
+    Vorgesetzte Vorgesetzten Assistent Assistentin Kollege Kollegin Kollegen Chef Chefin
+    Freund Freundin Ehemann Ehefrau Witwe Doch Und Aber Als Auch Nur Dann Da""".split())
+NAME_RE = re.compile(r"^[A-ZÄÖÜ][\w'.-]*(?:\s+(?:von|van|de|der|den|da|di|du|le|la|del|zu)?\s*"
+                     r"[A-ZÄÖÜ][\w'.-]*){1,3}$")
+
+
+def desc_credits(desc):
+    """credits from an ARD/ZDF description, in the ARTE credits format:
+    "Mit A, B u.a." (actors; roles from "(Name)" after a role in the plot,
+    e.g. "Commissario Brunetti (Uwe Kockisch)"), "Buch: ...", "Regie: ...",
+    "Kamera: ..." etc. after | or " - ", and the country from the first words
+    ("Spielfilm Deutschland 2014"). Only name-like values are taken."""
+    if not desc:
+        return []
+    d = desc.replace("\r", "")
+    keys = "|".join(sorted(CREDIT_KEYS, key=len, reverse=True))
+    stop = (r"(?=\s*(?:\||\s-\s|\n|$|\b(?:" + keys + r")\s*:|\s+I\s+(?:" + keys + r")\s*:)"
+            r"|(?<![\s.][ua])\.\s+(?=[A-ZÄÖÜ„\"]))")      # or the end of a sentence
+
+    def names(text):
+        vals = [v.strip(" .;") for v in re.split(r",\s*|\s+und\s+|\s+&\s+", text)]
+        vals = [re.sub(r"\s+u\.\s*a\.?$|\s+und\s+andere\w*$", "", v).strip(" .") for v in vals]
+        vals = [v for v in vals if v]
+        good = [v for v in vals if NAME_RE.match(re.sub(r"\s*\(.*\)$", "", v))]
+        good = [v for v in good if not any(o != v and o.startswith(v) for o in good)]
+        return list(dict.fromkeys(good)) if len(good) * 2 >= len(vals) else []
+
+    out = {}
+    for key, text in re.findall(r"\b(" + keys + r")\s*:\s*(.+?)" + stop, d):
+        code = CREDIT_KEYS[key]
+        out.setdefault((code, "Mit" if code == "ACT" else key), []).extend(names(text))
+    # cast line: "Mit A, B, C u.a." - prefer one ending in "u.a." / before a
+    # credit or at the end of a line over a "Mit ..." sentence in the plot
+    best = None
+    for m in re.finditer(r"(?:^|\n|[.!?]\s+|\|\s*)Mit\s+(.+?)" + stop, d):
+        txt = m.group(1)
+        score = (bool(re.search(r"u\.\s*a\.?\s*$|und\s+andere\w*\s*$", txt)), len(names(txt)))
+        if names(txt) and (best is None or score >= best[0]):
+            best = (score, txt)
+    if best:
+        out.setdefault(("ACT", "Mit"), []).extend(names(best[1]))
+    acts = out.get(("ACT", "Mit"), [])
+    if acts:                    # roles from the plot: "Role Name (Actor)"
+        roles = []
+        for a in acts:
+            if "(" in a:
+                roles.append(a)
+                continue
+            r = re.search(r"((?:[A-ZÄÖÜ][\w'.-]*\s+)?[A-ZÄÖÜ][\w'.-]*)\s*\(" + re.escape(a) + r"\)", d)
+            words = [w for w in (r.group(1).split() if r else []) if w not in ROLE_STOP]
+            roles.append(f"{a} ({' '.join(words)})" if words else a)
+        out[("ACT", "Mit")] = roles
+    m = YEAR_DESC_RE.search(d)
+    if m:
+        land = re.sub(r"^\s*\S+\s*", "", m.group(0)[:m.start(1) - m.start(0)]).strip(" ,/")
+        countries = [c.strip() for c in re.split(r"\s*/\s*|,\s*|\s+und\s+", land) if c.strip()]
+        if countries and all(re.match(r"^[A-ZÄÖÜ][\wäöüß.-]+$", c) for c in countries):
+            out[("COUNTRY", "Land")] = countries
+    return [{"code": c, "label": lab, "values": list(dict.fromkeys(v))} for (c, lab), v in out.items() if v]
+
+
+def credits_nfo(root, credits, have_studio=None, skip=()):
     """Kodi fields from ARTE credits: <director>, <credits> (writers),
     <studio> (production company), <country>, <actor> name/role/order; the
     other roles (producer, camera, editing, music ...) as
     <mediathekcredit role="Kamera">Name</mediathekcredit>"""
     for c in credits or []:
         code, label, vals = c["code"], c["label"], c["values"]
+        if code in skip:
+            continue
         if code == "ACT":
             for n, v in enumerate(vals):
                 m = re.match(r"\s*(.*?)\s*\((.*)\)\s*$", v)
@@ -2717,8 +2817,10 @@ def write_metadata(url, a, dest_dir=Path(".")):
     sub_el(root, "mediathekurl", url)
     for k, v in cached_avail(url, st, getattr(a, "refresh", False) or getattr(a, "force", False)).items():
         sub_el(root, k, v)
-    if not epd:                         # epdata.xml has its own director/credits
-        credits_nfo(root, arte_credits(info, url, st), studio)
+    cr = arte_credits(info, url, st) or desc_credits(info.get("description"))
+    # epdata.xml episodes: director/writers come from epdata.xml
+    credits_nfo(root, cr, studio, skip=("REA", "SCE") if epd else ())
+    sub_el(root, "genre", zdf_genre(info, url, st))
     if epd:
         sub_el(root, "premiered", day)
         epdata_nfo(root, epd[0], epd[1])
