@@ -59,7 +59,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 86
+VERSION = 87
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 CHANGELOG_URL = UPDATE_URL.replace("mttool.py", "mttool.changelog.txt")
 
@@ -655,7 +655,7 @@ def production_year(info, url, st=None):
 
 
 def production_year_src(info, url, st=None, fetch=True):
-    """(year or None, where from: "description", "ZDF movie page", "none");
+    """(year or None, where from: "description", "ZDF movie page", "ARTE page", "none");
     fetch=False: no page fetch (and nothing stored if it would be needed)"""
     e = st.ep(url) if st else None
     meta = (e or {}).get("meta")
@@ -669,8 +669,19 @@ def production_year_src(info, url, st=None, fetch=True):
         year, src = m.group(1), "description"
     page = info.get("webpage_url") or url or ""
     mm = re.search(r"zdf\.de/(?:play|video)/filme/([a-z0-9-]+-movie-\d+)", page)
-    if not year and mm and not fetch:
+    arte = re.search(r"arte\.tv/\w\w/videos/\d{6}-\d{3}-[A-Z]", page)
+    if not year and (mm or arte) and not fetch:
         return None, "not fetched"
+    if not year and arte:               # credits on the page: {"code":"PRODUCTION_YEAR",...}
+        try:
+            h = re.sub(r'\\+"', '"', http_get(page))
+            y = re.search(r'"code"\s*:\s*"PRODUCTION_YEAR"[^}]*?"values"\s*:\s*\[\s*"\D*((?:19|20)\d\d)', h)
+            if y:
+                year, src = y.group(1), "ARTE page"
+        except Exception as ex:
+            print(f"warning: no production year for {with_name(url, st)}: {describe_error(ex)}",
+                  file=sys.stderr)
+            return None, "lookup failed"
     if not year and mm:
         try:
             h = re.sub(r'\\+"', '"', http_get(f"{ZDF}/filme/{mm.group(1)}"))

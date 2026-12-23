@@ -1,5 +1,10 @@
 mttool.py -- CHANGELOG
 ----------------------------------------------------------------------------
+Version 87
+  - Production year for ARTE videos from the video page's credits
+    ({"code":"PRODUCTION_YEAR","values":["1976"]}), e.g. Inspektor Clouseau
+    - Der beste Mann bei Interpol: 1976 (--debug: "from ARTE page").
+
 Version 86
   - list-validate removed: its expected URL lists went stale as videos
     expire, and it only checked listing, none of the later features.

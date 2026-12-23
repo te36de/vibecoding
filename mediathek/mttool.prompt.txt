@@ -1,4 +1,4 @@
-PROMPTS TO REPRODUCE THIS SCRIPT (version 86)
+PROMPTS TO REPRODUCE THIS SCRIPT (version 87)
 ----------------------------------------------------------------------------
 MAINTENANCE RULE: whenever a new version of this script is generated,
   1. increase VERSION and add an entry at the top of
@@ -500,7 +500,9 @@ Prompt 6b (local state):
   start matching YEAR_DESC_RE ("Spielfilm|Fernsehfilm|Kinofilm|...|Krimi
   ... <country> 19xx/20xx", up to 60 chars), else for ZDF
   /play|video/filme/<slug>-movie-NNN the page https://www.zdf.de/filme/
-  <slug>-movie-NNN, "productionPeriod":{"label":"2024"}; cached in the
+  <slug>-movie-NNN, "productionPeriod":{"label":"2024"}; for ARTE
+  /videos/<programme id>/ the video page's credits entry
+  {"code":"PRODUCTION_YEAR","label":"Jahr","values":["1976"]}; cached in the
   entry's meta "production_year" ("" = none; a failed fetch is not cached);
   added in place to existing .nfo without <year> when meta is stored.
   Movies (Mediathek name without season/episode, no epdata match) are
