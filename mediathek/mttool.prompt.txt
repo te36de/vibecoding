@@ -1,4 +1,4 @@
-PROMPTS TO REPRODUCE THIS SCRIPT (version 89)
+PROMPTS TO REPRODUCE THIS SCRIPT (version 90)
 ----------------------------------------------------------------------------
 MAINTENANCE RULE: whenever a new version of this script is generated,
   1. increase VERSION and add an entry at the top of
@@ -52,7 +52,13 @@ Prompt 1:
                               download options as download, except -o and
                               --info-json)
     download [URL]            download URL, without URL read URLs line by
-                              line from stdin (skip blank and # lines);
+                              line from stdin (skip blank and # lines;
+                              on a terminal first print "<cmd>: no URL
+                              given, reading URLs or file names from
+                              stdin, one per line, end with Ctrl-D", plus
+                              " (for the series in 00from.txt use
+                              list-download / list-download-all)" if that
+                              file exists);
                               URL or a stdin line not starting with
                               http(s):// is a file name (.mkv, .nfo or no
                               extension; also for download-metadata and

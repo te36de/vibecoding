@@ -1,5 +1,11 @@
 mttool.py -- CHANGELOG
 ----------------------------------------------------------------------------
+Version 90
+  - download / download-metadata / download-all without URL on a terminal
+    say that they read URLs or file names from stdin (end with Ctrl-D) and,
+    if there is a 00from.txt, point to list-download / list-download-all,
+    instead of seemingly hanging.
+
 Version 89
   - ARD/ZDF: credits parsed from the description into the .nfo like ARTE's:
     "Mit A, B u.a." -> <actor> (role from "Role (Actor)" in the plot, e.g.

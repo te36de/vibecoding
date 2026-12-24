@@ -59,7 +59,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 89
+VERSION = 90
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 CHANGELOG_URL = UPDATE_URL.replace("mttool.py", "mttool.changelog.txt")
 
@@ -4529,6 +4529,11 @@ def main():
         urls = list_index_urls(a)
         return metadata_many(urls, a, series_url=a.index_url)
     def args_or_stdin():
+        if not a.url and sys.stdin.isatty():
+            hint = (f" (for the series in {FROM_FILE} use list-download / list-download-all)"
+                    if Path(FROM_FILE).exists() else "")
+            print(f"{a.cmd}: no URL given, reading URLs or file names from stdin, one per line, "
+                  f"end with Ctrl-D{hint}", file=sys.stderr)
         items = [a.url] if a.url else [l.strip() for l in sys.stdin
                                        if l.strip() and not l.lstrip().startswith("#")]
         return resolve_targets(items, a.state or State(), a)
