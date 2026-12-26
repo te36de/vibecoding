@@ -2,6 +2,19 @@
 # ============================================================================
 # x265opt.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 7
+#   - Dolby Vision: a source with a DOVI configuration record is encoded
+#     with -dolbyvision 1 (x265/x265-10: single layer, profile 8.1 from an
+#     HDR10-compatible source incl. profile 7, whose enhancement layer is
+#     dropped - no loss for MEL; AV1: profile 10.x), in search and encode.
+#     x265 needs VBV for DV (HRD): vbv-maxrate=vbv-bufsize=40000 above
+#     1080p, 20000 up to 1080p, unless --x265-params sets vbv-maxrate.
+#     Notes for profile 7 (EL dropped), profile 5 (no HDR10 fallback),
+#     x264 (cannot carry DV) and ffmpeg without the dolbyvision option.
+#     --dv off drops Dolby Vision (-dolbyvision 0, HDR10/base layer only).
+#     Search caches of DV sources get their own key (dv) as the VBV cap
+#     changes the encodes.
+#
 # Version 6
 #   - Command "encode INPUT": re-encode a whole file into MKV, the (first
 #     real) video track with --codec x265 (default) / x265-10 / x264 / av1,
@@ -96,7 +109,7 @@ import sys
 import tempfile
 import time
 
-VERSION = 6
+VERSION = 7
 
 DETAILS = """how the search works:
   codecs    x265 (default), x265-10 (x265 in 10 bit also for 8-bit sources),
@@ -179,6 +192,70 @@ def find_tools(arg, codecs, need_vmaf=True):
     if "x265-10" in codecs and "yuv420p10le" not in out(
             [FF, "-hide_banner", "-h", "encoder=libx265"]):
         sys.exit(f"error: {FF}'s libx265 cannot encode 10 bit (needs a 10-bit or multilib x265)")
+
+
+# ---------------------------------------------------------------- Dolby Vision
+
+DV_CODECS = ("x265", "x265-10", "av1")
+_DV_OK = {}
+
+
+def dovi(v):
+    """DOVI configuration record of a probed video stream, or None"""
+    for sd in v.get("side_data_list", []):
+        if sd.get("side_data_type") == "DOVI configuration record":
+            g = lambda k: int(sd.get(k) or 0)
+            return {"profile": g("dv_profile"), "level": g("dv_level"),
+                    "compat": g("dv_bl_signal_compatibility_id"),
+                    "el": g("el_present_flag"), "rpu": g("rpu_present_flag")}
+    return None
+
+
+def dv_supported(codec):
+    """does this ffmpeg's encoder have the dolbyvision option (ffmpeg >= 7.0)?"""
+    enc = CODECS[codec]
+    if enc not in _DV_OK:
+        _DV_OK[enc] = "dolbyvision" in out([FF, "-hide_banner", "-h", f"encoder={enc}"])
+    return _DV_OK[enc]
+
+
+def dv_setup(v, codec, mode, x265_extra=""):
+    """-> (active, encoder options without stream specifier, extra x265 params, notes)"""
+    d = dovi(v)
+    if not d:
+        return False, [], "", []
+    src = f"Dolby Vision profile {d['profile']}.{d['compat']}" + (" with EL" if d["el"] else "")
+    notes = []
+    if d["profile"] == 5:
+        notes.append("profile 5 has no HDR10 fallback: without its RPU the colours are wrong; "
+                     "the result only plays correctly on Dolby Vision devices")
+    if mode == "off" or codec not in DV_CODECS:
+        why = "--dv off" if mode == "off" else f"{codec} cannot carry Dolby Vision"
+        notes.insert(0, f"source: {src}; {why}: Dolby Vision dropped, base layer "
+                        f"{'(HDR10)' if d['compat'] in (1, 6) else ''} only")
+        return False, (["-dolbyvision", "0"] if codec in DV_CODECS and dv_supported(codec) else []), "", notes
+    if not dv_supported(codec):
+        notes.insert(0, f"source: {src}; this ffmpeg has no -dolbyvision option for {CODECS[codec]} "
+                        "(needs ffmpeg 7.0 or newer): Dolby Vision dropped")
+        return False, [], "", notes
+    tgt = "AV1 profile 10" if codec == "av1" else (
+        "profile 5" if d["profile"] == 5 else "profile 8.1" if d["compat"] in (1, 6) else
+        "single-layer profile")
+    notes.insert(0, f"source: {src} -> encoded as Dolby Vision {tgt} (RPU carried over)")
+    if d["el"]:
+        notes.append("enhancement layer dropped: no loss for MEL; a FEL loses its extra detail "
+                     "(check: makemkvcon --noscan info FILE | grep dvhe)")
+    xp = ""
+    if codec != "av1" and "vbv-maxrate" not in (x265_extra or ""):
+        r = 40000 if int(v.get("width") or 0) > 1920 else 20000
+        xp = f"vbv-maxrate={r}:vbv-bufsize={r}"
+        notes.append(f"x265 needs VBV for Dolby Vision: {xp} (kbit/s; --x265-params vbv-maxrate=... "
+                     "to change)")
+    return True, ["-dolbyvision", "1"], xp, notes
+
+
+def join_params(*ps):
+    return ":".join(x for x in ps if x)
 
 
 def probe(path, extra=()):
@@ -298,6 +375,8 @@ class Job:
         k = {"input": os.path.basename(self.inp), "size": os.path.getsize(self.inp),
              "starts": [round(s, 2) for s in self.starts], "seglen": round(self.seglen, 2),
              "x265_params": a.x265_params or "", "subsample": a.subsample, "version": 1}
+        if self.dv(codec)[0]:               # Dolby Vision encodes (with VBV cap) differ
+            k["dv"] = 1
         if codec != "x265":                 # x265 key unchanged: version 1 caches stay valid
             k["codec"] = codec
             k["x265_params"] = getattr(a, PARAMS_OF[codec]) or ""
@@ -308,6 +387,7 @@ class Job:
         dst = os.path.join(self.tdir, f"enc{i}.{codec}.{preset}.crf{crf:g}.mkv")
         vf = ["-vf", "framestep=2"] if self.is50 else []
         pix = "yuv420p10le" if self.enc_ten(codec) else "yuv420p"
+        _, dvo, dvx, _ = self.dv(codec)
         if codec == "av1":
             params = ["-crf", f"{crf:g}", "-g", str(4 * max(1, round(self.out_fps)))]
             if self.args.av1_params:
@@ -315,16 +395,20 @@ class Job:
         elif codec == "x264":
             params = ["-x264-params", x264_params(crf, self.out_fps, self.args.x264_params)]
         else:
-            params = ["-x265-params", x265_params(self.v, crf, self.out_fps, self.args.x265_params)]
+            params = ["-x265-params", x265_params(self.v, crf, self.out_fps,
+                                                  join_params(dvx, self.args.x265_params))]
         cmd = [FF, "-hide_banner", "-v", "error", "-nostdin", "-y", "-i", src, "-map", "0:v:0",
                *vf, "-c:v", CODECS[codec], "-preset", preset, "-pix_fmt", pix,
-               *params, *color_opts(self.v), "-an", "-sn", dst]
+               *params, *dvo, *color_opts(self.v), "-an", "-sn", dst]
         t0 = time.time()
         r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
         el = time.time() - t0
         if r.returncode:
             sys.exit(f"error: {codec} encode failed: {r.stderr.strip()[-500:]}\n  {' '.join(cmd)}")
         return dst, el
+
+    def dv(self, codec):
+        return dv_setup(self.v, codec, self.args.dv, self.args.x265_params)
 
     def enc_ten(self, codec):
         """encode in 10 bit? (AV1 and x265-10 always, others like the source)"""
@@ -737,6 +821,9 @@ version {VERSION}""")
     g.add_argument("--av1-params", default="", metavar="P",
                    help="extra SVT-AV1 parameters (-svtav1-params), e.g. 'tune=0' or "
                         "'enable-overlays=1:scd=1'")
+    g.add_argument("--dv", choices=["auto", "off"], default="auto",
+                   help="Dolby Vision sources: auto (default) keeps Dolby Vision (x265: profile "
+                        "8.1, AV1: profile 10), off drops it")
     g = ap.add_argument_group("segments and VMAF")
     g.add_argument("--segments", type=int, default=4, help="number of segments (default 4)")
     g.add_argument("--seglen", type=float, default=60, metavar="S",
@@ -780,6 +867,9 @@ version {VERSION}""")
     g.add_argument("--x264-params", default="", metavar="P", help="extra x264 parameters")
     g.add_argument("--av1-params", default="", metavar="P",
                    help="extra SVT-AV1 parameters (-svtav1-params)")
+    g.add_argument("--dv", choices=["auto", "off"], default="auto",
+                   help="Dolby Vision sources: auto (default) keeps Dolby Vision (x265: profile "
+                        "8.1, AV1: profile 10), off drops it")
     g = ap.add_argument_group("output")
     g.add_argument("-o", "--output", metavar="FILE", help="output file (default <input>.CODEC.mkv)")
     g.add_argument("--force", action="store_true", help="overwrite an existing output file")
@@ -830,6 +920,8 @@ def encode(argv):
     part = outp + ".part"
 
     sv = f":v:{k}"
+    dvon, dvo, dvx, dvnotes = dv_setup(v, codec, a.dv, a.x265_params)
+    dvo = [x + sv if x.startswith("-") else x for x in dvo]
     if codec == "av1":
         vp = [f"-crf{sv}", f"{crf:g}", f"-g{sv}", str(4 * max(1, round(out_fps)))]
         if a.av1_params:
@@ -837,7 +929,8 @@ def encode(argv):
     elif codec == "x264":
         vp = [f"-x264-params{sv}", x264_params(f"{crf:g}", out_fps, a.x264_params)]
     else:
-        vp = [f"-x265-params{sv}", x265_params(v, f"{crf:g}", out_fps, a.x265_params)]
+        vp = [f"-x265-params{sv}", x265_params(v, f"{crf:g}", out_fps,
+                                               join_params(dvx, a.x265_params))]
     col = color_opts(v)
     col = [x + sv if x.startswith("-") else x for x in col]
     subs = [x for x in j["streams"] if x["codec_type"] == "subtitle"]
@@ -852,7 +945,7 @@ def encode(argv):
            f"-c:v{sv}", CODECS[codec], f"-preset{sv}", preset,
            f"-pix_fmt{sv}", "yuv420p10le" if ten else "yuv420p",
            *([f"-filter:v{sv}", "framestep=2"] if is50 else []),
-           *vp, *col, "-f", "matroska", part]
+           *vp, *dvo, *col, "-f", "matroska", part]
 
     LOG = open(os.path.splitext(outp)[0] + ".x265opt.log", "a")
     LOG.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} x265opt.py version {VERSION}: "
@@ -863,6 +956,8 @@ def encode(argv):
         f"{'10' if ten else '8'} bit, {out_fps:g} fps" + (" (framestep=2)" if is50 else "") +
         "; other tracks copied" + (f"; {ndata} data track(s) dropped" if ndata else "") +
         (f"; {len(sconv) // 2} mov_text subtitle(s) -> SRT" if sconv else ""))
+    for n in dvnotes:
+        log(n)
     log(f"output: {outp}")
     LOG.write("command: " + " ".join(cmd) + "\n")
     t0 = time.time()
@@ -984,6 +1079,12 @@ def main():
         if not job.ten and any(c in TEN_BIT for c in a.codecs) else "")) +
         f"; VMAF model {job.model}; target mean >= {a.mean:g}, "
         f"1% low > {a.low:g}")
+    seen = set()
+    for c in a.codecs:
+        for n in job.dv(c)[3]:
+            if n not in seen:
+                seen.add(n)
+                log(f"{c}: {n}")
 
     def cleanup(*_):
         if not a.keep and not a.tmpdir:
@@ -1032,7 +1133,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 6)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 7)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1128,6 +1229,19 @@ if __name__ == "__main__":
 #     one; "help" all of them. The search is the default command, the
 #     word "search" may be given. Each command's parser is built by its
 #     own function. Search help explains the method (DETAILS text).
+#   - Dolby Vision (search and encode, option --dv auto|off): if the
+#     probed source has a "DOVI configuration record" (dv_profile,
+#     dv_bl_signal_compatibility_id, el_present_flag), x265/x265-10/av1
+#     encodes get -dolbyvision 1 (with stream specifier in encode) when
+#     "ffmpeg -h encoder=..." lists the option (ffmpeg >= 7.0), else a
+#     note that DV is dropped. x265 additionally gets vbv-maxrate =
+#     vbv-bufsize = 40000 above 1080p / 20000 up to 1080p (x265 refuses
+#     DV without VBV/HRD) unless --x265-params contains vbv-maxrate.
+#     Notes: target profile (8.1 for HDR10-compatible sources incl.
+#     profile 7, 5 stays 5, AV1 profile 10), EL dropped (no loss for MEL,
+#     check with makemkvcon), profile 5 without HDR10 fallback, x264 cannot
+#     carry DV. --dv off: -dolbyvision 0. Search cache key gets dv=1 when
+#     DV is encoded.
 #   - Help with grouped options and examples; --version.
 #   Add a changelog comment at the top (numeric versions, VERSION constant)
 #   and this prompt list at the end, and keep both updated with every new
