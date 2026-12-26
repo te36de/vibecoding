@@ -1,5 +1,16 @@
 mttool.py -- CHANGELOG
 ----------------------------------------------------------------------------
+Version 91
+  - Before a command runs, the external programs it needs (yt-dlp, ffmpeg,
+    ffprobe) are looked up in PATH (and in ~/.local/share/mttool/bin). If
+    one is missing, mttool.py offers (on a terminal, y/N) to download static
+    builds into ~/.local/share/mttool/bin and uses them from then on:
+    yt-dlp from its GitHub releases (Linux x86_64/arm64, macOS, Windows
+    standalone; other Linux CPUs the python zipapp), ffmpeg/ffprobe from
+    johnvansickle.com (Linux amd64/arm64/armhf/armel/i686), evermeet.cx
+    (macOS) or BtbN's GitHub builds (Windows). Without a terminal: error
+    naming what is missing.
+
 Version 90
   - download / download-metadata / download-all without URL on a terminal
     say that they read URLs or file names from stdin (end with Ctrl-D) and,

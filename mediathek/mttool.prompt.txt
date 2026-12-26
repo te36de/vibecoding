@@ -1,4 +1,4 @@
-PROMPTS TO REPRODUCE THIS SCRIPT (version 90)
+PROMPTS TO REPRODUCE THIS SCRIPT (version 91)
 ----------------------------------------------------------------------------
 MAINTENANCE RULE: whenever a new version of this script is generated,
   1. increase VERSION and add an entry at the top of
@@ -540,6 +540,26 @@ Prompt 6b (local state):
   once per URL and run. A movie title ending in "(19xx|20xx)" gives the
   note "note: 'T' (URL): title ends in (Y), probably a series episode
   (series not recognized)" (list-title notes, else only with --debug).
+
+External programs: TOOLS_NEEDED per command (download*, list-download*:
+  yt-dlp, ffmpeg, ffprobe; *metadata, info, list, list-title: yt-dlp;
+  fix-subs, mtvdl-convert: ffmpeg, ffprobe; none for the rest, nor with
+  --dry-run). Before running, put $XDG_DATA_HOME (else ~/.local/share)
+  /mttool/bin first in PATH if it exists and look the programs up
+  (shutil.which). Missing ones: "<cmd> needs X, Y, not found in PATH",
+  list the download URLs and, on a terminal, ask "download static builds of
+  ... into <dir>? [y/N]"; yes: download each URL once (http_get_bytes),
+  take the binaries from it (the file itself, or the member with that name
+  from the .tar.xz/.zip), write them executable (via .part + rename), then
+  check again; otherwise exit "error: X missing; install them (e.g. with
+  your package manager) or run this command in a terminal to have them
+  downloaded". URLs: yt-dlp github.com/yt-dlp/yt-dlp/releases/latest/
+  download/ yt-dlp_linux (x86_64), yt-dlp_linux_aarch64, yt-dlp_macos,
+  yt-dlp.exe, other Linux CPUs "yt-dlp" (zipapp, needs python3); ffmpeg +
+  ffprobe: Linux johnvansickle.com/ffmpeg/releases/ffmpeg-release-<amd64|
+  arm64|armhf|armel|i686>-static.tar.xz, macOS evermeet.cx/ffmpeg/
+  getrelease/zip and .../getrelease/ffprobe/zip, Windows github.com/BtbN/
+  FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip.
 
 Server requests: never in parallel (PARALLEL = 1; ZDF answered bursts
   with HTTP 429 for minutes). HOST_GAP {"zdf.de": 1}: at least that many

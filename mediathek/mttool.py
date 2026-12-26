@@ -59,7 +59,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 90
+VERSION = 91
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 CHANGELOG_URL = UPDATE_URL.replace("mttool.py", "mttool.changelog.txt")
 
@@ -1820,6 +1820,112 @@ def info_print(st, a):
         if act[k].get("file") and Path(act[k]["file"]).exists()))
     known = {Path(e["file"]).name for e in eps.values() if e.get("file")}
     section("untracked", sorted(p.name for p in Path(".").glob("*.mkv") if p.name not in known))
+
+
+# ---------------------------------------------------------------- tools
+TOOLS_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "mttool" / "bin"
+TOOLS_NEEDED = {        # which external programs a command uses
+    "download": ("yt-dlp", "ffmpeg", "ffprobe"), "download-all": ("yt-dlp", "ffmpeg", "ffprobe"),
+    "list-download": ("yt-dlp", "ffmpeg", "ffprobe"), "list-download-all": ("yt-dlp", "ffmpeg", "ffprobe"),
+    "download-metadata": ("yt-dlp",), "list-download-metadata": ("yt-dlp",),
+    "info": ("yt-dlp",), "list": ("yt-dlp",), "list-title": ("yt-dlp",),
+    "fix-subs": ("ffmpeg", "ffprobe"), "mtvdl-convert": ("ffmpeg", "ffprobe"),
+}
+
+
+def tool_downloads():
+    """{tool: (url, kind)} of static binary builds for this platform; kind:
+    "file" (the binary itself), "tar"/"zip" (archive with the binary in it)"""
+    import platform
+    sysname, mach = platform.system(), platform.machine().lower()
+    yt = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
+    if sysname == "Linux":
+        arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64",
+                "armv7l": "armhf", "armv6l": "armel", "i686": "i686", "i386": "i686"}.get(mach)
+        # standalone builds only for x86_64 and arm64; elsewhere (Raspberry Pi
+        # 1-3 with 32-bit OS ...) the platform-independent zipapp, run by python3
+        ytname = {"amd64": "yt-dlp_linux", "arm64": "yt-dlp_linux_aarch64"}.get(arch, "yt-dlp")
+        ff = (f"https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-{arch}-static.tar.xz", "tar") \
+            if arch else None
+        return {"yt-dlp": (yt + ytname, "file"), "ffmpeg": ff, "ffprobe": ff}
+    if sysname == "Darwin":
+        return {"yt-dlp": (yt + "yt-dlp_macos", "file"),
+                "ffmpeg": ("https://evermeet.cx/ffmpeg/getrelease/zip", "zip"),
+                "ffprobe": ("https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip", "zip")}
+    if sysname == "Windows":
+        ff = ("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
+              "ffmpeg-master-latest-win64-gpl.zip", "zip")
+        return {"yt-dlp": (yt + "yt-dlp.exe", "file"), "ffmpeg": ff, "ffprobe": ff}
+    return {}
+
+
+def install_tools(names, url, kind):
+    """download url once and put the binaries names (from the archive, or the
+    file itself) into TOOLS_DIR"""
+    import io
+    import stat
+    import tarfile
+    import zipfile
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+    ext = ".exe" if os.name == "nt" else ""
+    print(f"downloading {', '.join(names)} from {url}", file=sys.stderr)
+    data = http_get_bytes(url, what=", ".join(names))
+    found = {}
+    if kind == "file":
+        found[names[0]] = data
+    elif kind == "tar":
+        with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+            for mbr in tf.getmembers():
+                n = Path(mbr.name).name
+                if mbr.isfile() and n in [x + ext for x in names]:
+                    found[n[:len(n) - len(ext)] if ext else n] = tf.extractfile(mbr).read()
+    else:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            for zn in zf.namelist():
+                n = Path(zn).name
+                if n in [x + ext for x in names]:
+                    found[n[:len(n) - len(ext)] if ext else n] = zf.read(zn)
+    for name in names:
+        if name not in found:
+            raise RuntimeError(f"{name}{ext} not found in {url}")
+        dest = TOOLS_DIR / (name + ext)
+        tmp = dest.with_name(dest.name + ".part")
+        tmp.write_bytes(found[name])
+        tmp.chmod(tmp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        os.replace(tmp, dest)
+        print(f"installed {dest}", file=sys.stderr)
+
+
+def ensure_tools(cmd):
+    """the programs command cmd needs must be in PATH (TOOLS_DIR first); for
+    missing ones offer to download static builds into TOOLS_DIR"""
+    if TOOLS_DIR.is_dir():
+        os.environ["PATH"] = str(TOOLS_DIR) + os.pathsep + os.environ.get("PATH", "")
+    missing = [t for t in TOOLS_NEEDED.get(cmd, ()) if not shutil.which(t)]
+    if not missing:
+        return
+    dl = tool_downloads()
+    can = [t for t in missing if dl.get(t)]
+    print(f"{cmd} needs {', '.join(missing)}, not found in PATH", file=sys.stderr)
+    if can and sys.stdin.isatty():
+        groups = {}
+        for t in can:
+            groups.setdefault(dl[t], []).append(t)
+        for (url, kind), ts in groups.items():
+            print(f"  {', '.join(ts)}: {url}", file=sys.stderr)
+        ans = input(f"download static builds of {', '.join(can)} into {TOOLS_DIR}? [y/N] ")
+        if ans.strip().lower() in ("y", "yes", "j", "ja"):
+            for (url, kind), ts in groups.items():
+                try:
+                    install_tools(ts, url, kind)
+                except Exception as e:
+                    sys.exit(f"error: could not install {', '.join(ts)}: {describe_error(e)}")
+            os.environ["PATH"] = str(TOOLS_DIR) + os.pathsep + os.environ.get("PATH", "")
+            missing = [t for t in missing if not shutil.which(t)]
+            if not missing:
+                return
+    sys.exit(f"error: {', '.join(missing)} missing; install them (e.g. with your package "
+             f"manager) or run this command in a terminal to have them downloaded")
 
 
 # ---------------------------------------------------------------- local state
@@ -4462,6 +4568,8 @@ def main():
     a = ap.parse_args()
     if a.cmd and a.cmd != "selfupdate":
         migrate_state_file()
+    if a.cmd and not getattr(a, "dry_run", False):
+        ensure_tools(a.cmd)
     if hasattr(a, "index_url"):
         a.index_urls = list(dict.fromkeys(a.index_url)) or from_file_urls()
         bad = [u for u in a.index_urls if not re.match(r"https?://", u)]
