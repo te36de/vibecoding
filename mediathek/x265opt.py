@@ -2,6 +2,15 @@
 # ============================================================================
 # x265opt.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 8
+#   - encode: fixed the stream specifiers of -c and -filter (were written
+#     as -c:v:v:K, which newer ffmpeg rejects with "Stream type specified
+#     multiple times").
+#   - encode: --start S / --duration S to encode only a piece (e.g. to
+#     test codec, Dolby Vision or settings quickly).
+#   - encode: SVT-AV1's info banner suppressed (SVT_LOG=2, warnings only,
+#     unless SVT_LOG is set).
+#
 # Version 7
 #   - Dolby Vision: a source with a DOVI configuration record is encoded
 #     with -dolbyvision 1 (x265/x265-10: single layer, profile 8.1 from an
@@ -109,7 +118,7 @@ import sys
 import tempfile
 import time
 
-VERSION = 7
+VERSION = 8
 
 DETAILS = """how the search works:
   codecs    x265 (default), x265-10 (x265 in 10 bit also for 8-bit sources),
@@ -852,6 +861,8 @@ def encode_parser(me):
   {me} encode film.mkv                       x265 fast, CRF 21 (27 above 1080p)
   {me} encode film.mkv --crf 23 --preset medium -o small.mkv
   {me} encode film.mkv --codec av1 --preset 4 --crf 32 --check
+  {me} encode film.mkv --codec av1 --start 600 --duration 30 -o test.mkv
+                                             30 s test piece from 10:00
 
 version {VERSION}""")
     ap.add_argument("input", help="video file (mkv, mp4, ts, ...)")
@@ -870,6 +881,10 @@ version {VERSION}""")
     g.add_argument("--dv", choices=["auto", "off"], default="auto",
                    help="Dolby Vision sources: auto (default) keeps Dolby Vision (x265: profile "
                         "8.1, AV1: profile 10), off drops it")
+    g.add_argument("--start", type=float, metavar="S",
+                   help="start at S seconds (for a test piece; default: from the beginning)")
+    g.add_argument("--duration", type=float, metavar="S",
+                   help="encode only S seconds (for a test piece; default: all)")
     g = ap.add_argument_group("output")
     g.add_argument("-o", "--output", metavar="FILE", help="output file (default <input>.CODEC.mkv)")
     g.add_argument("--force", action="store_true", help="overwrite an existing output file")
@@ -940,11 +955,13 @@ def encode(argv):
             sconv += [f"-c:s:{n}", "srt"]
     ndata = sum(1 for x in j["streams"] if x["codec_type"] == "data")
 
-    cmd = [FF, "-hide_banner", "-nostdin", "-v", "error", "-stats", "-y", "-i", a.input,
+    cmd = [FF, "-hide_banner", "-nostdin", "-v", "error", "-stats", "-y",
+           *(["-ss", f"{a.start:g}"] if a.start else []),
+           *(["-t", f"{a.duration:g}"] if a.duration else []), "-i", a.input,
            "-map", "0", "-map", "-0:d", "-c", "copy", *sconv,
-           f"-c:v{sv}", CODECS[codec], f"-preset{sv}", preset,
+           f"-c{sv}", CODECS[codec], f"-preset{sv}", preset,
            f"-pix_fmt{sv}", "yuv420p10le" if ten else "yuv420p",
-           *([f"-filter:v{sv}", "framestep=2"] if is50 else []),
+           *([f"-filter{sv}", "framestep=2"] if is50 else []),
            *vp, *dvo, *col, "-f", "matroska", part]
 
     LOG = open(os.path.splitext(outp)[0] + ".x265opt.log", "a")
@@ -962,7 +979,8 @@ def encode(argv):
     LOG.write("command: " + " ".join(cmd) + "\n")
     t0 = time.time()
     try:
-        r = subprocess.run(cmd, stderr=None)        # -stats progress goes to the terminal
+        r = subprocess.run(cmd, stderr=None,        # -stats progress goes to the terminal
+                           env=dict(os.environ, SVT_LOG=os.environ.get("SVT_LOG", "2")))
     except KeyboardInterrupt:
         r = None
     el = time.time() - t0
@@ -973,6 +991,14 @@ def encode(argv):
                  f"error: ffmpeg failed (exit {r.returncode}); command in "
                  f"{os.path.splitext(outp)[0]}.x265opt.log")
     os.replace(part, outp)
+    if a.start or a.duration:               # piece: scale sizes and speed to its length
+        piece = min(a.duration or dur, max(0.0, dur - (a.start or 0)))
+        so = os.path.getsize(outp)
+        log(f"done in {hms(el)} (speed {piece / el:.2f}x): {so / 1e6:.1f} MB for {piece:g} s "
+            f"({so * 8 / piece / 1e6:.2f} Mbit/s, all tracks)")
+        if a.check:
+            log("note: --check compares with the whole input, skipped for a piece")
+        return 0
     si, so = os.path.getsize(a.input), os.path.getsize(outp)
     log(f"done in {hms(el)} (speed {dur / el:.2f}x): {so / 1e6:.0f} MB vs. {si / 1e6:.0f} MB = "
         f"{100 * so / si:.1f}% (saved {100 - 100 * so / si:.1f}%), whole files")
@@ -1133,7 +1159,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 7)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 8)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1221,7 +1247,10 @@ if __name__ == "__main__":
 #     mov_text subtitles -> srt; extra params as in the search. Output
 #     <input>.CODEC.mkv or -o, written to <output>.part and renamed,
 #     --force to overwrite, ffmpeg -stats progress on the terminal; print
-#     sizes and speed; --check runs compare on the result. Log to
+#     sizes and speed; --check runs compare on the result. Stream
+#     specifiers: -c:v:K is written as -c + ":v:K" (never "-c:v" + ":v:K").
+#     --start/--duration (input -ss/-t) encode a test piece; then print
+#     size and Mbit/s of the piece and skip --check. Log to
 #     <output>.x265opt.log (including the ffmpeg command).
 #   - Help: x265opt.py without arguments or -h prints the module docstring
 #     (command list) and the argparse usage line of every command
