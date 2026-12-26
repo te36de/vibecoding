@@ -2,6 +2,15 @@
 # ============================================================================
 # x265opt.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 9
+#   - Search result: "est. full size" now = other tracks unchanged + video
+#     scaled by the segment ratio (as encode produces it). Before, the whole
+#     input incl. audio/subtitles was scaled, which underestimated files
+#     with big audio tracks. Original video size from the track's
+#     NUMBER_OF_BYTES / BPS tag (mkvmerge, MakeMKV), else from the segment
+#     bit rate; printed with the other tracks' size. New column "video"
+#     with the estimated video-only size.
+#
 # Version 8
 #   - encode: fixed the stream specifiers of -c and -filter (were written
 #     as -c:v:v:K, which newer ffmpeg rejects with "Stream type specified
@@ -118,7 +127,7 @@ import sys
 import tempfile
 import time
 
-VERSION = 8
+VERSION = 9
 
 DETAILS = """how the search works:
   codecs    x265 (default), x265-10 (x265 in 10 bit also for 8-bit sources),
@@ -261,6 +270,24 @@ def dv_setup(v, codec, mode, x265_extra=""):
         notes.append(f"x265 needs VBV for Dolby Vision: {xp} (kbit/s; --x265-params vbv-maxrate=... "
                      "to change)")
     return True, ["-dolbyvision", "1"], xp, notes
+
+
+def orig_video_bytes(v, dur, seg_bps):
+    """size of the original video track in bytes, and where the number comes from"""
+    t = v.get("tags") or {}
+    for k in ("NUMBER_OF_BYTES", "NUMBER_OF_BYTES-eng"):
+        try:
+            if int(t.get(k) or 0) > 0:
+                return int(t[k]), "video size from track statistics"
+        except ValueError:
+            pass
+    for x in (v.get("bit_rate"), t.get("BPS"), t.get("BPS-eng")):
+        try:
+            if x and int(x) > 0:
+                return int(int(x) * dur / 8), "video size from track bit rate"
+        except ValueError:
+            pass
+    return int(seg_bps * dur), "video size estimated from the segments' bit rate"
 
 
 def join_params(*ps):
@@ -1136,22 +1163,29 @@ def main():
 
     log(f"\nRESULT for {os.path.basename(a.input)} (target: VMAF mean >= {a.mean:g}, "
         f"1% low > {a.low:g}; {job.content:.0f} s of content; {hms(time.time() - t0)} total)")
+    insize = os.path.getsize(a.input)
+    vbytes, src_v = orig_video_bytes(v, dur, job.orig_bytes / job.content)
+    vbytes = min(vbytes, insize)
+    other = insize - vbytes
+    gb = lambda b: f"{b / 1e9:.2f} GB" if b >= 1e9 else f"{b / 1e6:.0f} MB"
+    log(f"original: video {gb(vbytes)} + other tracks {gb(other)} = {gb(insize)}")
     log(f"{'codec':7s} {'preset':9s} {'CRF':>4s} {'VMAF':>6s} {'1%low':>6s} {'size':>6s} "
-        f"{'saved':>6s} {'speed':>6s}  est. full size")
+        f"{'saved':>6s} {'speed':>6s} {'video':>8s}  est. full size")
     for codec in a.codecs:
         for p in a.codec_presets[codec]:
             crf, r = res[codec][p]
             if r is None:
                 log(f"{codec:7s} {p:9s}  (no result)")
                 continue
-            full = os.path.getsize(a.input) * r["bytes"] / job.orig_bytes
-            fs = f"{full / 1e9:.2f} GB" if full >= 1e9 else f"{full / 1e6:.0f} MB"
+            vid = vbytes * r["bytes"] / job.orig_bytes
+            fs = f"{gb(vid):>8s}  {gb(other + vid)}"
             log(f"{codec:7s} {p:9s} {('<' + str(a.crf_range[codec][0])) if crf is None else crf:>4} {r['mean']:6.2f} "
                 f"{r['low1']:6.2f} {100 * r['bytes'] / job.orig_bytes:5.1f}% "
                 f"{100 - 100 * r['bytes'] / job.orig_bytes:5.1f}% {job.content / r['enc']:5.2f}x  {fs}" +
                 ("  (target not reached)" if crf is None else ""))
-    log("size/saved: video bytes vs. the original's same segments (whole file incl. audio: "
-        "est. full size scales the input file); speed: content time / encode time")
+    log(f"size/saved: video bytes vs. the original's same segments; video: estimated video "
+        f"track; est. full size: video + other tracks unchanged ({src_v}); "
+        "speed: content time / encode time")
     return 0
 
 
@@ -1159,7 +1193,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 8)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 9)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1271,6 +1305,10 @@ if __name__ == "__main__":
 #     check with makemkvcon), profile 5 without HDR10 fallback, x264 cannot
 #     carry DV. --dv off: -dolbyvision 0. Search cache key gets dv=1 when
 #     DV is encoded.
+#   - Result table: original video track size from its NUMBER_OF_BYTES
+#     tag, else bit_rate/BPS x duration, else segment bytes/s x duration;
+#     print "original: video X + other tracks Y"; column "video" = that
+#     size x segment ratio; "est. full size" = other tracks + video.
 #   - Help with grouped options and examples; --version.
 #   Add a changelog comment at the top (numeric versions, VERSION constant)
 #   and this prompt list at the end, and keep both updated with every new
