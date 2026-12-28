@@ -2,6 +2,21 @@
 # ============================================================================
 # x265opt.py -- CHANGELOG
 # ----------------------------------------------------------------------------
+# Version 10
+#   - Interlaced sources: detected with ffmpeg's idet filter on three 10 s
+#     pieces of the input (at 30/50/70%), cross-checked with ffprobe's
+#     field_order; interlaced only if one field order clearly dominates
+#     (>= 4x the other). Progressive content in an interlaced stream (e.g. a 25p
+#     film broadcast as 1080i/576i) counts as progressive. --interlaced
+#     auto|tff|bff|no overrides the detection.
+#   - x264 encodes interlaced sources as interlaced (x264 tff=1 / bff=1,
+#     MBAFF, with -field_order tt/bb), in search and encode, so the CRF
+#     search finds the ideal parameters for that case. x265/AV1 encode the
+#     woven frames progressively (a warning says so: combing is kept).
+#     A 50 fps rate is never treated as doubled 25p when interlaced.
+#     VMAF compares the woven frames. x264 search caches of interlaced
+#     sources get their own key (il).
+#
 # Version 9
 #   - Search result: "est. full size" now = other tracks unchanged + video
 #     scaled by the segment ratio (as encode produces it). Before, the whole
@@ -127,7 +142,7 @@ import sys
 import tempfile
 import time
 
-VERSION = 9
+VERSION = 10
 
 DETAILS = """how the search works:
   codecs    x265 (default), x265-10 (x265 in 10 bit also for 8-bit sources),
@@ -210,6 +225,56 @@ def find_tools(arg, codecs, need_vmaf=True):
     if "x265-10" in codecs and "yuv420p10le" not in out(
             [FF, "-hide_banner", "-h", "encoder=libx265"]):
         sys.exit(f"error: {FF}'s libx265 cannot encode 10 bit (needs a 10-bit or multilib x265)")
+
+
+# ---------------------------------------------------------------- interlace
+
+def detect_interlace(inp, v, dur, mode="auto"):
+    """-> ("tff" | "bff" | None, description)"""
+    fo = v.get("field_order") or "unknown"
+    probe_il = {"tt": "tff", "tb": "tff", "bb": "bff", "bt": "bff"}.get(fo)
+    if mode in ("tff", "bff"):
+        return mode, f"interlaced {mode.upper()} (--interlaced {mode}; ffprobe field_order {fo})"
+    if mode == "no":
+        return None, f"progressive (--interlaced no; ffprobe field_order {fo})"
+    tff = bff = prog = und = 0
+    for frac in (0.3, 0.5, 0.7):
+        st = max(0.0, dur * frac - 5)
+        r = subprocess.run([FF, "-hide_banner", "-nostats", "-v", "info", "-nostdin",
+                            "-ss", f"{st:.3f}", "-t", "10", "-i", inp, "-map", f"0:{v['index']}",
+                            "-vf", "idet", "-an", "-sn", "-dn", "-f", "null", "-"],
+                           capture_output=True, text=True, errors="replace")
+        m = re.findall(r"Multi frame detection:\s*TFF:\s*(\d+)\s*BFF:\s*(\d+)\s*"
+                       r"Progressive:\s*(\d+)\s*Undetermined:\s*(\d+)", r.stderr)
+        if m:
+            a, b, c, d = map(int, m[-1])
+            tff, bff, prog, und = tff + a, bff + b, prog + c, und + d
+    counts = f"idet TFF {tff} BFF {bff} progressive {prog} undetermined {und}"
+    if tff + bff + prog == 0:
+        if probe_il:
+            return probe_il, f"interlaced {probe_il.upper()} (ffprobe field_order {fo}; idet gave no result)"
+        return None, f"progressive (ffprobe field_order {fo}; idet gave no result)"
+    hi, lo = max(tff, bff), min(tff, bff)
+    # real interlacing: one field order clearly dominates; motion in progressive content
+    # makes idet report TFF and BFF in similar numbers
+    if hi > prog and hi >= 4 * lo:
+        il = "tff" if tff >= bff else "bff"
+        warn = "" if not probe_il or probe_il == il else f"; NOTE: stream flags say {probe_il.upper()}"
+        return il, f"interlaced {il.upper()} ({counts}; ffprobe field_order {fo}{warn})"
+    what = ("progressive content in an interlaced stream, encoded as progressive"
+            if probe_il else "progressive")
+    if hi > prog:
+        what += " (idet saw combing but no consistent field order: motion, not interlacing)"
+    return None, f"{what} ({counts}; ffprobe field_order {fo})"
+
+
+def il_note(il, codec):
+    if il and codec != "x264":
+        return (f"{codec}: interlaced source encoded as progressive frames (fields woven, "
+                "combing kept, less efficient) - use x264 for interlaced encoding")
+    if il:
+        return f"x264: interlaced encoding ({il}=1, MBAFF), field order {il.upper()}"
+    return ""
 
 
 # ---------------------------------------------------------------- Dolby Vision
@@ -345,10 +410,12 @@ def x265_params(v, crf, fps, extra):
     return ":".join(p)
 
 
-def x264_params(crf, fps, extra):
+def x264_params(crf, fps, extra, il=None):
     # colour signalling: libx264 takes it from ffmpeg's -color_* options
     k = max(1, round(fps))
     p = [f"crf={crf}", f"keyint={4 * k}", f"min-keyint={k}", "open-gop=0"]
+    if il:                                  # interlaced (MBAFF); tff/bff imply interlaced=1
+        p.append(f"{il}=1")
     if extra:
         p.append(extra)
     return ":".join(p)
@@ -374,7 +441,8 @@ class Job:
     def __init__(self, args, inp, v, dur):
         self.args, self.inp, self.v = args, inp, v
         self.fps = rate(v.get("avg_frame_rate") or "0") or rate(v.get("r_frame_rate") or "0")
-        self.is50 = abs(self.fps - 50) < 0.6
+        self.il, self.il_info = detect_interlace(inp, v, dur, args.interlaced)
+        self.is50 = abs(self.fps - 50) < 0.6 and not self.il
         self.out_fps = self.fps / 2 if self.is50 else self.fps
         self.ten = "10" in (v.get("pix_fmt") or "") or "12" in (v.get("pix_fmt") or "")
         self.width = int(v.get("width") or 0)
@@ -413,6 +481,8 @@ class Job:
              "x265_params": a.x265_params or "", "subsample": a.subsample, "version": 1}
         if self.dv(codec)[0]:               # Dolby Vision encodes (with VBV cap) differ
             k["dv"] = 1
+        if self.il and codec == "x264":     # interlaced x264 encodes differ
+            k["il"] = self.il
         if codec != "x265":                 # x265 key unchanged: version 1 caches stay valid
             k["codec"] = codec
             k["x265_params"] = getattr(a, PARAMS_OF[codec]) or ""
@@ -429,7 +499,9 @@ class Job:
             if self.args.av1_params:
                 params += ["-svtav1-params", self.args.av1_params]
         elif codec == "x264":
-            params = ["-x264-params", x264_params(crf, self.out_fps, self.args.x264_params)]
+            params = ["-x264-params", x264_params(crf, self.out_fps, self.args.x264_params, self.il)]
+            if self.il:
+                params += ["-field_order", "tt" if self.il == "tff" else "bb"]
         else:
             params = ["-x265-params", x265_params(self.v, crf, self.out_fps,
                                                   join_params(dvx, self.args.x265_params))]
@@ -860,6 +932,10 @@ version {VERSION}""")
     g.add_argument("--dv", choices=["auto", "off"], default="auto",
                    help="Dolby Vision sources: auto (default) keeps Dolby Vision (x265: profile "
                         "8.1, AV1: profile 10), off drops it")
+    g.add_argument("--interlaced", choices=["auto", "tff", "bff", "no"], default="auto",
+                   help="interlaced source: auto (default: detect with idet), tff/bff force "
+                        "interlaced with that field order, no = treat as progressive; x264 "
+                        "encodes interlaced sources interlaced")
     g = ap.add_argument_group("segments and VMAF")
     g.add_argument("--segments", type=int, default=4, help="number of segments (default 4)")
     g.add_argument("--seglen", type=float, default=60, metavar="S",
@@ -908,6 +984,10 @@ version {VERSION}""")
     g.add_argument("--dv", choices=["auto", "off"], default="auto",
                    help="Dolby Vision sources: auto (default) keeps Dolby Vision (x265: profile "
                         "8.1, AV1: profile 10), off drops it")
+    g.add_argument("--interlaced", choices=["auto", "tff", "bff", "no"], default="auto",
+                   help="interlaced source: auto (default: detect with idet), tff/bff force "
+                        "interlaced with that field order, no = treat as progressive; x264 "
+                        "encodes interlaced sources interlaced")
     g.add_argument("--start", type=float, metavar="S",
                    help="start at S seconds (for a test piece; default: from the beginning)")
     g.add_argument("--duration", type=float, metavar="S",
@@ -941,7 +1021,8 @@ def encode(argv):
     k = vids.index(v)                       # position among video streams -> :v:K
     dur = float(j["format"].get("duration") or 0)
     fps = rate(v.get("avg_frame_rate") or "0") or rate(v.get("r_frame_rate") or "0")
-    is50 = abs(fps - 50) < 0.6 and not a.keep_fps
+    il, il_info = detect_interlace(a.input, v, dur, a.interlaced)
+    is50 = abs(fps - 50) < 0.6 and not a.keep_fps and not il
     out_fps = fps / 2 if is50 else fps
     ten = any(x in (v.get("pix_fmt") or "") for x in ("10", "12")) or codec in TEN_BIT
     big = int(v.get("width") or 0) > 1920 or int(v.get("height") or 0) > 1088
@@ -969,7 +1050,9 @@ def encode(argv):
         if a.av1_params:
             vp += [f"-svtav1-params{sv}", a.av1_params]
     elif codec == "x264":
-        vp = [f"-x264-params{sv}", x264_params(f"{crf:g}", out_fps, a.x264_params)]
+        vp = [f"-x264-params{sv}", x264_params(f"{crf:g}", out_fps, a.x264_params, il)]
+        if il:
+            vp += [f"-field_order{sv}", "tt" if il == "tff" else "bb"]
     else:
         vp = [f"-x265-params{sv}", x265_params(v, f"{crf:g}", out_fps,
                                                join_params(dvx, a.x265_params))]
@@ -1000,6 +1083,9 @@ def encode(argv):
         f"{'10' if ten else '8'} bit, {out_fps:g} fps" + (" (framestep=2)" if is50 else "") +
         "; other tracks copied" + (f"; {ndata} data track(s) dropped" if ndata else "") +
         (f"; {len(sconv) // 2} mov_text subtitle(s) -> SRT" if sconv else ""))
+    log(f"scan: {il_info}")
+    if il_note(il, codec):
+        log(il_note(il, codec))
     for n in dvnotes:
         log(n)
     log(f"output: {outp}")
@@ -1132,6 +1218,12 @@ def main():
         if not job.ten and any(c in TEN_BIT for c in a.codecs) else "")) +
         f"; VMAF model {job.model}; target mean >= {a.mean:g}, "
         f"1% low > {a.low:g}")
+    log(f"scan: {job.il_info}")
+    for c in a.codecs:
+        if il_note(job.il, c):
+            log(il_note(job.il, c))
+    if job.il:
+        log("VMAF: compares the woven (interlaced) frames of original and encode")
     seen = set()
     for c in a.codecs:
         for n in job.dv(c)[3]:
@@ -1193,7 +1285,7 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # ============================================================================
-# PROMPTS TO REPRODUCE THIS SCRIPT (version 9)
+# PROMPTS TO REPRODUCE THIS SCRIPT (version 10)
 # ----------------------------------------------------------------------------
 # MAINTENANCE RULE: whenever a new version of this script is generated,
 #   1. increase VERSION and add an entry to the CHANGELOG at the top,
@@ -1309,6 +1401,18 @@ if __name__ == "__main__":
 #     tag, else bit_rate/BPS x duration, else segment bytes/s x duration;
 #     print "original: video X + other tracks Y"; column "video" = that
 #     size x segment ratio; "est. full size" = other tracks + video.
+#   - Interlace (search and encode, --interlaced auto|tff|bff|no): auto runs
+#     ffmpeg -vf idet on 10 s at 30/50/70% of the input (-ss before -i,
+#     -v info, parse the last "Multi frame detection" line of each run) and
+#     sums TFF/BFF/progressive; interlaced if the larger of TFF/BFF is
+#     > progressive and >= 4x the smaller (similar TFF and BFF counts =
+#     motion in progressive content), order by the larger count; no idet result -> ffprobe field_order
+#     (tt/tb = TFF, bb/bt = BFF). Log "scan: ..." with counts, field_order
+#     and a note if they disagree; "progressive content in an interlaced
+#     stream" when flags say interlaced but idet says progressive.
+#     Interlaced: x264 gets x264-params tff=1 / bff=1 plus -field_order
+#     tt/bb; other codecs a warning (encoded as woven progressive frames);
+#     never framestep=2. x264 cache key gets il=tff/bff.
 #   - Help with grouped options and examples; --version.
 #   Add a changelog comment at the top (numeric versions, VERSION constant)
 #   and this prompt list at the end, and keep both updated with every new
