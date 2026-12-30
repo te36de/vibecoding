@@ -1,4 +1,4 @@
-PROMPTS TO REPRODUCE THIS SCRIPT (version 91)
+PROMPTS TO REPRODUCE THIS SCRIPT (version 92)
 ----------------------------------------------------------------------------
 MAINTENANCE RULE: whenever a new version of this script is generated,
   1. increase VERSION and add an entry at the top of
@@ -516,7 +516,23 @@ Prompt 6b (local state):
   <director>, SCE -> <credits>, PRD -> <studio> (unless equal to the
   channel studio), COUNTRY -> <country>, PRODUCTION_YEAR/ORIGIN skipped,
   every other code -> <mediathekcredit role="<label>">value</...>;
-  ARD/ZDF (no ARTE credits): desc_credits(description) in the same
+  ZDF movies (play URL /play|video/filme/<slug>-movie-NNN/... or the movie
+  page https://www.zdf.de/filme/<slug>-movie-NNN itself): fetch the movie
+  page once, keep parse_zdf_details() as meta "zdf_page": year
+  (productionPeriod label), genre (genreMetaCollection title), plot = the
+  text <div>s of the tabpanel "...-content-Details" before its first <h2>
+  (<br> -> newline, joined by blank lines, only parts > 20 chars), credits
+  from its <h2>Darsteller</h2> list ("Role - Actor" -> ACT "Actor (Role)")
+  and <h2>Stab</h2> list ("Regie|Buch|Drehbuch|Kamera|Musik|Schnitt|
+  Produktion|Produzent - Name[, Name]" -> REA/SCE/IMA/MUS/MON/PRD/PRO,
+  other functions their upper-cased name with the label). In the .nfo:
+  <plot> = that text if any (then the short description as <outline>
+  unless contained), credits as for ARTE, <genre>. Movie .nfo/images use
+  the MKV's name (output_stem, with .<year>); .nfo/images of the entry's
+  older .nfo name are renamed to it (rename_metadata, "renamed: a -> b",
+  logged). --force overwrites .nfo files using the stored data (yt-dlp
+  again only with --refresh).
+  ARD/ZDF (no ARTE or ZDF page credits): desc_credits(description) in the same
   format: "Regie|Buch|Drehbuch|Autor(in)|Kamera|Musik|Schnitt|Produktion|
   Produzent(in)|Darsteller: values" up to | / " - " / " I <key>:" / line or
   sentence end; cast "Mit A, B, C u.a." (several "Mit" sentences: prefer

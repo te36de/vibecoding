@@ -59,7 +59,7 @@ moved into place only after a successful mux.
 
 Needs: python3 (stdlib only), yt-dlp, ffmpeg in PATH.
 """
-VERSION = 91
+VERSION = 92
 UPDATE_URL = "https://raw.githubusercontent.com/te36de/vibecoding/main/mediathek/mttool.py"
 CHANGELOG_URL = UPDATE_URL.replace("mttool.py", "mttool.changelog.txt")
 
@@ -668,7 +668,7 @@ def production_year_src(info, url, st=None, fetch=True):
     if m:
         year, src = m.group(1), "description"
     page = info.get("webpage_url") or url or ""
-    mm = re.search(r"zdf\.de/(?:play|video)/filme/([a-z0-9-]+-movie-\d+)", page)
+    mm = zdf_movie_slug(info, url)
     arte = re.search(r"arte\.tv/\w\w/videos/\d{6}-\d{3}-[A-Z]", page)
     if not year and (mm or arte) and not fetch:
         return None, "not fetched"
@@ -681,17 +681,11 @@ def production_year_src(info, url, st=None, fetch=True):
         if y:
             year, src = y.group(0), "ARTE page"
     if not year and mm:
-        try:
-            h = re.sub(r'\\+"', '"', http_get(f"{ZDF}/filme/{mm.group(1)}"))
-            y = re.search(r'"productionPeriod"\s*:\s*\{\s*"label"\s*:\s*"\D*((?:19|20)\d\d)', h)
-            if y:
-                year, src = y.group(1), "ZDF movie page"
-            g = re.search(r'"genreMetaCollection"\s*:\s*\{\s*"title"\s*:\s*"([^"]+)"', h)
-            if meta is not None:
-                meta["genre"] = json_unescape(g.group(1)) if g else ""
-        except Exception as ex:
-            print(f"warning: no production year for {with_name(url, st)}: {ex}", file=sys.stderr)
+        zp = zdf_movie_page(info, url, st)
+        if zp is None:
             return None, "lookup failed"    # not stored: tried again next time
+        if zp.get("year"):
+            year, src = zp["year"], "ZDF movie page"
     if meta is not None:
         meta["production_year"] = year or ""
         meta["production_year_from"] = src
@@ -702,26 +696,102 @@ def production_year_src(info, url, st=None, fetch=True):
 YEAR_DEBUGGED = set()
 
 
-def zdf_genre(info, url, st=None):
-    """genre of a ZDF movie (its movie page's genreMetaCollection title, fetched
-    together with the year and kept in meta "genre"); None if unknown"""
+def zdf_movie_slug(info, url):
+    """the ZDF movie page id "<slug>-movie-NNN" of a ZDF movie (from its play
+    URL /play|video/filme/<slug>-movie-NNN/... or the movie page itself)"""
+    for page in (info.get("webpage_url") or "", url or ""):
+        m = re.search(r"zdf\.de/(?:(?:play|video)/)?filme/([a-z0-9-]+-movie-\d+)", page)
+        if m:
+            return m
+    return None
+
+
+def parse_zdf_details(html):
+    """a ZDF movie page: {"year", "genre", "plot" (the long text of the
+    "Details" tab), "credits" (Darsteller "Role - Actor", Stab "Regie -
+    Name" ... in the ARTE credits format)}"""
+    import html as htmlmod
+    h = re.sub(r'\\+"', '"', html)
+    out = {"year": "", "genre": "", "plot": "", "credits": []}
+    y = re.search(r'"productionPeriod"\s*:\s*\{\s*"label"\s*:\s*"\D*((?:19|20)\d\d)', h)
+    out["year"] = y.group(1) if y else ""
+    g = re.search(r'"genreMetaCollection"\s*:\s*\{\s*"title"\s*:\s*"([^"]+)"', h)
+    out["genre"] = json_unescape(g.group(1)) if g else ""
+    i = html.find('-content-Details"')
+    if i < 0:
+        return out
+    j = html.find("</section>", i)
+    sec = html[i:j if j > 0 else i + 50000]
+
+    def text(x):
+        x = re.sub(r"<br\s*/?>", "\n", x)
+        return htmlmod.unescape(re.sub(r"<[^>]+>", "", x)).strip()
+    first_h2 = sec.find("<h2")
+    body = sec[:first_h2 if first_h2 >= 0 else len(sec)]
+    paras = [text(p) for p in re.findall(r"<div[^>]*>((?:(?!<div).)*?)</div>", body, re.S)]
+    out["plot"] = "\n\n".join(p for p in paras if len(p) > 20)
+    stab = {"Regie": "REA", "Buch": "SCE", "Drehbuch": "SCE", "Autor": "SCE", "Autorin": "SCE",
+            "Kamera": "IMA", "Musik": "MUS", "Schnitt": "MON", "Produktion": "PRD",
+            "Produzent": "PRO", "Produzentin": "PRO"}
+    for head, part in re.findall(r"<h2[^>]*>(.*?)</h2>(.*?)(?=<h2|$)", sec, re.S):
+        head = text(head)
+        items = [text(li) for li in re.findall(r"<li[^>]*>(.*?)</li>", part, re.S)]
+        if head == "Darsteller":
+            vals = []
+            for it in items:
+                role, _, name = it.rpartition(" - ")
+                vals.append(f"{name.strip()} ({role.strip()})" if role.strip() else it)
+            if vals:
+                out["credits"].append({"code": "ACT", "label": "Darsteller", "values": vals})
+        elif items:
+            by = {}
+            for it in items:
+                func, _, names = it.partition(" - ")
+                if not names:
+                    continue
+                func = func.strip()
+                for n in re.split(r",\s*|\s+und\s+", names):
+                    if n.strip():
+                        by.setdefault(func, []).append(n.strip())
+            for func, vals in by.items():
+                out["credits"].append({"code": stab.get(func, func.upper()), "label": func,
+                                       "values": vals})
+    return out
+
+
+def zdf_movie_page(info, url, st=None, fetch=True):
+    """parse_zdf_details() of the ZDF movie page of a ZDF movie, fetched once
+    and kept in meta "zdf_page"; {} if not a ZDF movie, None if the fetch
+    failed (or fetch=False and not stored)"""
+    mm = zdf_movie_slug(info, url)
+    if not mm:
+        return {}
     e = st.ep(url) if st else None
-    meta = (e or {}).get("meta") or {}
-    if "genre" in meta:
-        return meta["genre"] or None
-    page = info.get("webpage_url") or url or ""
-    mm = re.search(r"zdf\.de/(?:play|video)/filme/([a-z0-9-]+-movie-\d+)", page)
-    if not mm or not e or not e.get("meta"):
+    meta = (e or {}).get("meta")
+    if meta is not None and "zdf_page" in meta:
+        return meta["zdf_page"]
+    if "zdf_page" in info:
+        return info["zdf_page"]
+    if not fetch:
         return None
     try:
-        h = re.sub(r'\\+"', '"', http_get(f"{ZDF}/filme/{mm.group(1)}"))
-    except Exception:
+        zp = parse_zdf_details(http_get(f"{ZDF}/filme/{mm.group(1)}"))
+    except Exception as ex:
+        print(f"warning: no ZDF movie page data for {with_name(url, st)}: {describe_error(ex)}",
+              file=sys.stderr)
         return None
-    g = re.search(r'"genreMetaCollection"\s*:\s*\{\s*"title"\s*:\s*"([^"]+)"', h)
-    genre = json_unescape(g.group(1)) if g else ""
-    e["meta"]["genre"] = genre
-    st.dirty = True
-    return genre or None
+    if meta is not None:
+        meta["zdf_page"] = zp
+        st.dirty = True
+    return zp
+
+
+def zdf_genre(info, url, st=None):
+    """genre of a ZDF movie from its movie page (zdf_movie_page)"""
+    meta = ((st.ep(url) if st else None) or {}).get("meta") or {}
+    if meta.get("genre"):
+        return meta["genre"]
+    return (zdf_movie_page(info, url, st) or {}).get("genre") or None
 
 
 def json_unescape(t):
@@ -2863,23 +2933,47 @@ def nfo_add_url(nfo, url, st=None):
     return True
 
 
+def rename_metadata(dest_dir, old_stem, new_stem, st=None, url=None):
+    """rename the .nfo and images of an older name (e.g. without .<year>) to
+    the name the video has now, so Kodi keeps them together with the MKV"""
+    moved = []
+    for p in sorted(dest_dir.glob(glob_escape(old_stem) + "*")):
+        rest = p.name[len(old_stem):]
+        if not (rest == ".nfo" or (rest.startswith("-") and
+                                   p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"))):
+            continue
+        target = dest_dir / (new_stem + rest)
+        if target.exists():
+            continue
+        os.replace(p, target)
+        moved.append(f"{p.name} -> {target.name}")
+    if moved:
+        print("renamed: " + "; ".join(moved), file=sys.stderr)
+        if st and url:
+            st.set_ep(url, nfo=new_stem + ".nfo")
+            st.log("renamed", url=url, old=old_stem, new=new_stem)
+
+
 def write_metadata(url, a, dest_dir=Path(".")):
     """write Kodi .nfo + images for one video next to where download puts the MKV:
     episodes: <name>.nfo (episodedetails) + <name>-thumb.jpg, and in the folder
     tvshow.nfo / poster / fanart if missing; movies: <name>.nfo (movie) +
     <name>-poster / <name>-fanart"""
     st = getattr(a, "state", None)
-    info = cached_meta(url, st, getattr(a, "refresh", False) or getattr(a, "force", False))
+    info = cached_meta(url, st, getattr(a, "refresh", False))
     series, season, episode = episode_info(info, url)
     epd = epdata_for(info, url, a) if not getattr(a, "no_epdata", False) else None
     if epd:
         stem = epdata_stem(epd[1])
         series = epd[0]["name"]
         season, episode = ep_season_episode(epd[1])
-    else:
-        stem, _ = mediathek_stem(info, url, (series, season, episode))
+    else:                       # same name as the MKV (movies: with .<year>)
+        stem, _ = output_stem(info, url, (series, season, episode), a=a, notes=[])
     stem = resolve_stem(getattr(a, "state", None), url, stem, info.get("id"), a, dest_dir)
     nfo = dest_dir / (stem + ".nfo")
+    old = (st.ep(url) or {}).get("nfo") if st else None
+    if old and Path(old).stem != stem and not getattr(a, "dry_run", False):
+        rename_metadata(dest_dir, Path(old).stem, stem, st, url)
     title = info.get("title") or stem
     studio = info.get("channel") or STUDIO.get((info.get("extractor_key") or "").lower())
     land, port = pick_images(info)
@@ -2914,16 +3008,20 @@ def write_metadata(url, a, dest_dir=Path(".")):
         sub_el(root, "showtitle", series)
         sub_el(root, "season", season)
         sub_el(root, "episode", episode)
-    sub_el(root, "plot", info.get("description"))
+    long_plot = (zdf_movie_page(info, url, st) or {}).get("plot")   # ZDF "Details" tab
+    sub_el(root, "plot", long_plot or info.get("description"))
+    if long_plot and info.get("description") and info["description"].strip() not in long_plot:
+        sub_el(root, "outline", info.get("description"))
     sub_el(root, "runtime", runtime)
     sub_el(root, "mpaa", mpaa)
     sub_el(root, "aired" if is_episode else "premiered", day)
     sub_el(root, "studio", studio)
     sub_el(root, "uniqueid", info.get("id"), type=(studio or "mediathek").lower(), default="true")
     sub_el(root, "mediathekurl", url)
-    for k, v in cached_avail(url, st, getattr(a, "refresh", False) or getattr(a, "force", False)).items():
+    for k, v in cached_avail(url, st, getattr(a, "refresh", False)).items():
         sub_el(root, k, v)
-    cr = arte_credits(info, url, st) or desc_credits(info.get("description"))
+    zp = zdf_movie_page(info, url, st) or {}
+    cr = arte_credits(info, url, st) or zp.get("credits") or desc_credits(info.get("description"))
     # epdata.xml episodes: director/writers come from epdata.xml
     credits_nfo(root, cr, studio, skip=("REA", "SCE") if epd else ())
     sub_el(root, "genre", zdf_genre(info, url, st))
@@ -4515,7 +4613,8 @@ def main():
     p.add_argument("--yes", action="store_true", help="update without asking")
     def meta_opts(p):
         p.add_argument("--force", action="store_true",
-                       help="overwrite existing .nfo files and series images")
+                       help="overwrite existing .nfo files and series images (from the "
+                            "stored data; with --refresh also ask yt-dlp again)")
         p.add_argument("--dry-run", action="store_true", help="only print what would be written")
         p.add_argument("--refresh", action="store_true",
                        help=f"ignore what {STATE_FILE} knows, ask yt-dlp again")

@@ -1,5 +1,18 @@
 mttool.py -- CHANGELOG
 ----------------------------------------------------------------------------
+Version 92
+  - Fix: .nfo and images of movies are named like the MKV, i.e. with the
+    year (Name.1959.nfo); they lacked it since version 79. The metadata
+    commands rename .nfo/images of the older name to the MKV's name.
+  - ZDF movies: the "Details" tab of the movie page is used: its long text
+    becomes <plot> (the short description <outline>), "Darsteller" (Role -
+    Actor) <actor> with role, "Stab" (Regie/Buch/Kamera/Musik/... - Name)
+    <director>, <credits>, <mediathekcredit>. Fetched once with the year and
+    genre, kept in meta "zdf_page". Also for movie page URLs
+    (zdf.de/filme/<slug>-movie-NNN) given directly.
+  - --force rewrites .nfo files from the data stored in .mttool.json
+    (missing parts are fetched); only --refresh asks yt-dlp again.
+
 Version 91
   - Before a command runs, the external programs it needs (yt-dlp, ffmpeg,
     ffprobe) are looked up in PATH (and in ~/.local/share/mttool/bin). If
